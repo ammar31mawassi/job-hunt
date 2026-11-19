@@ -79,6 +79,24 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual([item["text"] for item in result], ["Technical Skill - SQL"])
         self.assertEqual(result[0]["type"], "required")
 
+    def test_verified_literal_skill_corrects_wrong_model_mapping(self):
+        job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Qualifications\nTechnical Skill - SQL", "Haifa")
+        cfg = {"preferred_tracks": ["General software and systems engineering"], "minimum_fit": 50}
+        profile = {"skills": ["Python", "SQL"], "education": [], "availability": "Immediate"}
+
+        def reviewer(_, payload, schema):
+            return {"level": "entry", "blocker_ids": [], "uncertain_ids": [],
+                    "matches": [{"rid": "R1", "eid": "skill.1"}]}
+
+        def critic(_, payload, schema):
+            self.assertEqual(payload["proposal"]["matches"], [{"rid": "R1", "eid": "skill.2"}])
+            return {"level": "entry", "blocker_ids": [], "uncertain_ids": [], "rejected_match_ids": ["R1"]}
+
+        result = assess(job, cfg, profile, {"projects": []}, reviewer, critic)
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(result["matches"][0]["evidence"], "SQL")
+
 
 class SourceTests(unittest.TestCase):
     def test_preserve_inline_html(self):
