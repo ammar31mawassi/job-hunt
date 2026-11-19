@@ -35,10 +35,14 @@ TENURE = re.compile(
     r"|ניסיון\s+(?:תעסוקתי|מקצועי|בתעשייה|מסחרי|בתפקיד דומה|קודם)", re.I)
 ACADEMIC_TIME = re.compile(r"graduat|until (?:your )?degree|remaining|left to (?:complete|study)|academic year|years? (?:of study|into (?:your|the) degree)|student for|יתרת|לסיום|שנת לימוד", re.I)
 REQ = re.compile(r"\b(?:qualifications?|requirements?)\b|what (?:you(?:'ll| will) need|we(?:'re| are) looking for)|"
-                 r"(?:your|ideal) profile|כישורים|דרישות|מה צריך|מה נדרש", re.I)
+                 r"skills (?:you bring|required|preferred)|preferred skills|(?:your|ideal) profile|"
+                 r"כישורים|דרישות|מה צריך|מה נדרש", re.I)
 END = re.compile(r"^(?:responsibilities|benefits|about (?:us|the team)|what we offer|equal opportunity|"
-                 r"additional compensation|interview integrity|all qualified applicants|how to apply|"
+                 r"additional compensation|interview integrity|all qualified applicants|how to apply|physical demands|"
                  r"תיאור התפקיד|תחומי אחריות|על החברה|מה אנחנו מציעים)\b", re.I)
+BOILERPLATE = re.compile(r"^(?:globally, our policy|all qualified applicants|if you need a reasonable accommodation|"
+                         r"we win as a team and are committed|applicants for these positions may be limited)"
+                         r"|certain positions require access to controlled goods", re.I)
 TOOLS = re.compile(r"(?<![\w+#])(?:python|java|javascript|typescript|react|angular|vue|node(?:\.js)?|"
                    r"php|sql|mysql|postgres(?:ql)?|mongodb|aws|azure|gcp|docker|kubernetes|"
                    r"linux|c\+\+|c#|golang|rust|git|rest|pytorch|tensorflow)(?![\w+#])", re.I)
@@ -87,10 +91,12 @@ def qualifications(text):
     result = []
     section = "unspecified"
     for line in text.splitlines():
-        for part in re.split(r"\s*[•▪●]\s*|(?<=[.!?;])\s+(?=[A-Zא-ת0-9])|"
-                             r"\s+-\s+(?!יתרון|חובה|לא חובה)(?=[A-Zא-ת0-9])", line):
+        delimiters = r"\s*[•▪●]\s*|(?<=[.!?;])\s+(?=[A-Zא-ת0-9])"
+        if line.count(" - ") >= 2 or ": -" in line:
+            delimiters += r"|\s+-\s+(?!יתרון|חובה|לא חובה)(?=[A-Zא-ת0-9])"
+        for part in re.split(delimiters, line):
             part = re.sub(r"\s+", " ", part).strip(" \t-–:")
-            if not part:
+            if not part or BOILERPLATE.search(part):
                 continue
             heading, colon, remainder = part.partition(":")
             if len(heading.split()) <= 9 and END.search(heading):

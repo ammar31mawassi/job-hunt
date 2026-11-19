@@ -9,6 +9,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from digest_mail import DeliveryUncertain
@@ -16,7 +17,7 @@ from engine import MODEL, ollama_json
 from extract import CVError, public_url
 from onboarding import validate_private
 
-from hunt_sources import Web, fetch_sources, firecrawl_hits, structured
+from hunt_sources import PostingClosed, Web, fetch_sources, firecrawl_hits, structured, workday_posting
 from hunt_mail import credentials, deliver, digest, linkedin_alerts, pdf_bytes
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_text, import_history, is_suppressed, job_keys,
@@ -24,7 +25,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-19.4"
+RATE_VERSION = "2026-11-19.5"
 
 
 def utc_after(**kwargs):
@@ -154,7 +155,22 @@ def verify(web, job):
         public_url(job["url"])
         return job
     url = job["listing_url"] or job["url"]
-    fresh = structured(web, job["source"], url, expected=job)
+    fresh = None
+    if (urlsplit(job["url"]).hostname or "").endswith(".myworkdayjobs.com"):
+        try:
+            fresh = workday_posting(web, job)
+        except PostingClosed:
+            raise
+        except requests.HTTPError as error:
+            if error.response.status_code == 410:
+                raise PostingClosed("Workday removed this posting") from error
+            if url == job["url"]:
+                raise
+        except (ValueError, KeyError, requests.RequestException):
+            if url == job["url"]:
+                raise
+    if fresh is None:
+        fresh = structured(web, job["source"], url, expected=job)
     if normalized(fresh["title"]) != normalized(job["title"]):
         raise ValueError("Live posting title changed")
     if role_key(fresh) != role_key(job):
@@ -224,6 +240,9 @@ def assess_queue(cfg, blocked, profile, catalog, stamp, web):
                 db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?
                              WHERE id=?""",
                            (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], row["id"]))
+        except PostingClosed:
+            with database() as db:
+                db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
         except (CVError, KeyError, TypeError, OSError, requests.RequestException, ValueError) as exc:
             with database() as db:
                 note_retry(db, row, f"Assessment: {type(exc).__name__}")
@@ -324,6 +343,9 @@ def eligible_for_delivery(db, row, cfg, blocked, web, seen):
             db.execute("UPDATE jobs SET status='filtered',detail=? WHERE id=?", (reason, row["id"]))
             return None
         raw = pdf_bytes(row, CV_ROOT / "output")
+    except PostingClosed:
+        db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
+        return None
     except (ValueError, KeyError, OSError, requests.RequestException) as exc:
         note_retry(db, row, f"Before delivery: {type(exc).__name__}")
         return None

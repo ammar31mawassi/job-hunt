@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
-from hunt_sources import canonical, description, record
+from hunt_sources import PostingClosed, canonical, description, record, workday_posting
 from pipeline import send_ready
-from screening import assess, initial_gate, qualifications, required_tenure
+from screening import assess, initial_gate, model_items, qualifications, required_tenure
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
@@ -72,6 +72,13 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual(result["decision"], "reject")
         self.assertIn("At least two years remaining until graduation", result["gaps"])
 
+    def test_workday_labels_and_conditional_legal_boilerplate(self):
+        body = ("Skills You Bring\nTechnical Skill - SQL\nPhysical Demands\n"
+                "Applicants for these positions may be limited by country of origin where required by law.")
+        result = model_items(body)
+        self.assertEqual([item["text"] for item in result], ["Technical Skill - SQL"])
+        self.assertEqual(result[0]["type"], "required")
+
 
 class SourceTests(unittest.TestCase):
     def test_preserve_inline_html(self):
@@ -96,6 +103,29 @@ class SourceTests(unittest.TestCase):
         """
         self.assertEqual(linkedin_links(content), {"https://www.linkedin.com/jobs/view/123":
                                                   {"title": "Software Intern", "company": "Violet Labs"}})
+
+    def test_workday_rechecks_official_posting_state(self):
+        job = record("mirror", "Software Intern", "Violet Labs",
+                     "https://violet.wd5.myworkdayjobs.com/en-US/External/job/Haifa/Software-Intern_R12345",
+                     "Full requirements", "Haifa", posted="2026-11-19")
+        expected = "https://violet.wd5.myworkdayjobs.com/wday/cxs/violet/External/job/Haifa/Software-Intern_R12345"
+        case = self
+
+        class Workday:
+            def allowed(self, url):
+                case.assertEqual(url, expected)
+
+            def json(self, url):
+                case.assertEqual(url, expected)
+                return {"jobPostingInfo": {"posted": True, "canApply": self.open, "title": "Software Intern",
+                                          "jobDescription": "<p>Basic qualifications</p><p>Python</p>"}}
+
+        web = Workday()
+        web.open = True
+        self.assertEqual(workday_posting(web, job)["description"], "Basic qualifications\nPython")
+        web.open = False
+        with self.assertRaises(PostingClosed):
+            workday_posting(web, job)
 
 
 class PersistenceTests(unittest.TestCase):

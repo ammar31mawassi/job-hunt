@@ -89,7 +89,7 @@ def job_url_keys(url):
         if match:
             keys.append("greenhouse:" + match[1])
     if p.hostname and (p.hostname.endswith("myworkdayjobs.com") or "nvidia" in p.hostname):
-        match = re.search(r"\b(JR\d{5,})\b", p.path, re.I)
+        match = re.search(r"(?:\b|_)(J?R\d{5,})\b", p.path, re.I)
         if match:
             keys.append("workday:" + p.hostname.split(".")[0] + ":" + match[1].lower())
     return keys
@@ -113,7 +113,7 @@ def payload_version(job):
 def source_priority(job):
     if job["direct"]:
         return 3
-    if job["source"].startswith(("goozali", "drushim")):
+    if job["source"].startswith(("goozali", "drushim", "misrotech")):
         return 2
     return 1
 

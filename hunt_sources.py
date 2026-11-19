@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
@@ -16,7 +16,7 @@ from bs4 import BeautifulSoup
 from extract import job_objects, public_url
 
 AGENT = "JobHunt/1.0 (personal job alerts)"
-MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "www.jobmaster.co.il", "www.alljobs.co.il"}
+MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il"}
 
 
 def canonical(url):
@@ -151,9 +151,7 @@ def page_fallback(page, final, source, expected):
         apply = page.select_one('a[data-gz-apply][href]')
         if len(parts) < 3 or not sections or not apply:
             raise ValueError("Goozali listing has no live application section")
-        target = urljoin(final, apply["href"])
-        if (urlsplit(target).hostname or "").endswith("linkedin.com"):
-            target = final
+        target = employer_link([apply], final)
         return record(source, title, parts[0], target, "\n".join(str(node) for node in sections),
                       parts[1], listing_url=final)
     if expected is None:
@@ -169,6 +167,45 @@ def page_fallback(page, final, source, expected):
                  r"(?:open|available|accepted)|position has been filled|המשרה אינה זמינה", body, re.I):
         raise ValueError("Live application has closed")
     return record(source, title, company, final, body, expected["location"], expected["posted"], listing_url=final)
+
+
+def employer_link(links, final):
+    origin = urlsplit(final).hostname
+    for link in links:
+        href = urljoin(final, link["href"])
+        parsed = urlsplit(href)
+        if parsed.scheme in {"https", "http"} and parsed.hostname and parsed.hostname != origin and not (
+                parsed.hostname == "linkedin.com" or parsed.hostname.endswith(".linkedin.com")):
+            return href
+    return final
+
+
+def workday_posting(web, job):
+    p = urlsplit(job["url"])
+    parts = p.path.strip("/").split("/")
+    if parts and re.fullmatch(r"[a-z]{2}-[a-z]{2}", parts[0], re.I):
+        parts.pop(0)
+    if len(parts) < 3 or parts[1] != "job" or not p.hostname.endswith(".myworkdayjobs.com"):
+        raise ValueError("Unrecognized Workday posting path")
+    tenant = p.hostname.split(".")[0]
+    endpoint = f"https://{p.hostname}/wday/cxs/{tenant}/{'/'.join(parts)}"
+    web.allowed(endpoint)
+    item = web.json(endpoint)["jobPostingInfo"]
+    if item.get("canApply") is not True or item.get("posted") is False:
+        raise PostingClosed("Workday application has closed")
+    posted = job["posted"]
+    if not posted:
+        relative = item.get("postedOn") or ""
+        match = re.fullmatch(r"Posted (\d+) Days? Ago", relative, re.I)
+        if match:
+            posted = (datetime.now(timezone.utc).date() - timedelta(days=int(match[1]))).isoformat()
+    return record(job["source"], item["title"], job["company"], item.get("externalUrl") or job["url"],
+                  item["jobDescription"], item.get("location") or job["location"], posted,
+                  listing_url=job["listing_url"], expires=job["expires"])
+
+
+class PostingClosed(ValueError):
+    pass
 
 
 def structured(web, source, url, *, expected=None):
@@ -204,19 +241,16 @@ def structured(web, source, url, *, expected=None):
     if item.get("jobLocationType") == "TELECOMMUTE":
         locality.append("Remote")
     organisation = item.get("hiringOrganization") or {}
+    host = urlsplit(final).hostname
     target = final
-    if urlsplit(final).hostname == "jobs.goozali.com":
-        for link in page.select("a[href]"):
-            if re.search(r"\bapply\b|הגשת מועמדות", link.get_text(" ", strip=True), re.I):
-                href = urljoin(final, link["href"])
-                host = urlsplit(href).hostname
-                if host and host != "jobs.goozali.com" and not host.endswith("linkedin.com"):
-                    target = href
-                    break
+    if host in {"jobs.goozali.com", "misrotech.com"}:
+        links = [link for link in page.select("a[href]") if re.search(
+            r"^\s*(?:apply\b|הגשת מועמדות)", link.get_text(" ", strip=True), re.I)]
+        target = employer_link(links, final)
     # Keep the structured listing as the source of the description and expiry.
     return record(source, item.get("title"), organisation.get("name"), target, item.get("description"),
                   ", ".join(str(s) for s in dict.fromkeys(s for s in locality if s)), item.get("datePosted"),
-                  direct=urlsplit(final).hostname not in MIRRORS, listing_url=final, expires=item.get("validThrough"))
+                  direct=host not in MIRRORS, listing_url=final, expires=item.get("validThrough"))
 
 
 def listing_links(page, final, pattern):
@@ -231,6 +265,10 @@ def listing_links(page, final, pattern):
                 card = node.find_parent("article")
                 heading = card.select_one("h3") if card else None
                 title = heading.get_text(" ", strip=True) if heading else ""
+            if origin == "misrotech.com":
+                heading = node.select_one("h2,h3")
+                if heading:
+                    title = heading.get_text(" ", strip=True)
             if title or url not in links:
                 links[url] = title
     return list(links.items())
