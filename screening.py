@@ -46,6 +46,12 @@ BOILERPLATE = re.compile(r"^(?:globally, our policy|all qualified applicants|if 
 TOOLS = re.compile(r"(?<![\w+#])(?:python|java|javascript|typescript|react|angular|vue|node(?:\.js)?|"
                    r"php|sql|mysql|postgres(?:ql)?|mongodb|aws|azure|gcp|docker|kubernetes|"
                    r"linux|c\+\+|c#|golang|rust|git|rest|pytorch|tensorflow)(?![\w+#])", re.I)
+DEGREE = re.compile(r"\b(?:b[.]?sc[.]?|bachelor(?:[’']s)?(?: degree)?|m[.]?sc[.]?|"
+                    r"master(?:[’']s)? degree|ph[.]?d[.]?|doctorate)\b|תואר (?:ראשון|שני|שלישי)", re.I)
+IN_PROGRESS = re.compile(r"pursuing|currently (?:studying|enrolled)|in progress|in pursuit|student|"
+                         r"working toward|studying (?:for|toward)|סטודנט|במהלך לימודי", re.I)
+DUAL_ROUTE = re.compile(r"or (?:equivalent|comparable) (?:practical |professional |work )?experience|"
+                        r"or (?:currently |actively )?(?:pursuing|studying|enrolled)|או ניסיון מקביל", re.I)
 CONCEPTS = {
     "test": r"\btest(?:s|ing|er)?\b|\bqa\b|בדיקות|תסריטי בדיקה|בדיקת",
     "debug": r"\bdebug(?:ging)?\b|troubleshoot|דיבאג|איתור תקלות",
@@ -177,6 +183,19 @@ def model_items(body):
     return items[:42]
 
 
+def completed_degree_blocker(job, profile):
+    details = [str(e.get("detail", "")) for e in profile["education"]]
+    if not details or not all(IN_PROGRESS.search(detail) for detail in details):
+        return None
+    for item in qualifications(job["description"]):
+        text = item["text"]
+        if item["type"] != "required" or not DEGREE.search(text) or IN_PROGRESS.search(text) or DUAL_ROUTE.search(text):
+            continue
+        # A degree listed on its own in the required section refers to an earned credential.
+        return text
+    return None
+
+
 def concepts(text):
     return {term for term, pattern in CONCEPTS.items() if re.search(pattern, text, re.I)}
 
@@ -188,6 +207,8 @@ def tools(text):
 def assess(job, cfg, profile, catalog, chat, critic_chat):
     from engine import object_schema
 
+    if degree_gap := completed_degree_blocker(job, profile):
+        return {"decision": "reject", "why": "Requires a completed degree", "score": 0, "gaps": [degree_gap]}
     items = model_items(job["description"])
     if not items:
         return {"decision": "hold", "why": "No usable qualification evidence", "score": 0}

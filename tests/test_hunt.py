@@ -10,7 +10,7 @@ from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
 from hunt_sources import PostingClosed, canonical, description, record, workday_posting
 from pipeline import send_ready
-from screening import assess, initial_gate, model_items, qualifications, required_tenure
+from screening import assess, completed_degree_blocker, initial_gate, model_items, qualifications, required_tenure
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
@@ -96,6 +96,15 @@ class ScreeningTests(unittest.TestCase):
         result = assess(job, cfg, profile, {"projects": []}, reviewer, critic)
         self.assertEqual(result["decision"], "pass")
         self.assertEqual(result["matches"][0]["evidence"], "SQL")
+
+    def test_completed_degree_is_required_even_with_zero_years(self):
+        profile = {"education": [{"detail": "B.Sc. Computer Science – In progress"}]}
+        job = {"description": "Requirements\nB.Sc. in Computer Science or a related field.\n0–2 years of experience."}
+        self.assertIn("B.Sc.", completed_degree_blocker(job, profile))
+        for statement in ("B.Sc. student in Computer Science", "Currently pursuing a bachelor's degree",
+                          "Bachelor's degree or equivalent practical experience"):
+            with self.subTest(statement=statement):
+                self.assertIsNone(completed_degree_blocker({"description": f"Required qualifications\n{statement}"}, profile))
 
 
 class SourceTests(unittest.TestCase):
