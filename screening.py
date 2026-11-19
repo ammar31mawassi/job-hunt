@@ -231,7 +231,7 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
         object_schema({"level": {"enum": levels}, "blocker_ids": id_list, "uncertain_ids": id_list,
                        "rejected_match_ids": id_list}))
     hard_signal = re.compile(r"graduat|completed|have a (?:bachelor|master)|degree|enrol|university|experience|"
-                             r"citizen|clearance|work authori|availability|(?:days|hours) per week|nationality|"
+                             r"gpa|citizen|clearance|work authori|availability|(?:days|hours) per week|nationality|"
                              r"ממוצע|תואר|ניסיון|סטודנט|חובה|אזרחות|סיווג", re.I)
     blockers = list(dict.fromkeys(rid for rid in analysis["blocker_ids"] + critique["blocker_ids"]
                                  if rmap[rid]["type"] != "preferred" and hard_signal.search(rmap[rid]["text"])
@@ -256,10 +256,17 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
         matches[rid] = {"requirement": text, "evidence": evidence[eid], "id": eid}
     levels_found = {analysis["level"], critique["level"]}
     entry = entry_title(job["title"]) or levels_found == {"entry"}
-    gaps = [rmap[rid]["text"] for rid in dict.fromkeys(blockers + uncertain)]
+    gap_ids = list(dict.fromkeys(blockers + uncertain))
+    evidenced_tools = set().union(*(tools(proof["evidence"]) for proof in matches.values()))
+    for rid, item in rmap.items():
+        if item["type"] == "required" and rid not in matches and tools(item["text"]) - evidenced_tools:
+            gap_ids.append(rid)
+    gaps = [rmap[rid]["text"] for rid in dict.fromkeys(gap_ids)]
     tracks = get_tracks(job["title"], cfg["preferred_tracks"])
     order = cfg["preferred_tracks"].index(tracks[0]) if tracks else 0
-    score = min(100, (44 if entry else 30) + max(0, 15 - order * 4) + min(35, 8 * len(matches)))
+    strength = len({match["id"] for match in matches.values()})
+    score = max(0, (44 if entry else 30) + max(0, 15 - order * 4) + min(40, 8 * strength)
+                - min(10, 2 * len(gaps)))
     if not matches:
         score = min(score, 40)
     why, decision = "Evidence supports an entry route", "pass"

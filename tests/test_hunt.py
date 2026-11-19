@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
 from hunt_sources import canonical, description, record
-from screening import initial_gate, qualifications, required_tenure
-from storage import database, is_suppressed, job_keys, role_key, suppress, upsert_job
+from pipeline import send_ready
+from screening import assess, initial_gate, qualifications, required_tenure
+from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
 class ScreeningTests(unittest.TestCase):
@@ -47,6 +49,28 @@ class ScreeningTests(unittest.TestCase):
         self.assertIn("older", initial_gate(dict(job, posted="2026-09-01"), cfg, [], now=now))
         self.assertEqual(initial_gate(dict(job, title="Senior Backend Software Intern"), cfg, [], now=now),
                          "Senior or management title")
+
+    def test_critic_can_veto_an_overlooked_requirement(self):
+        job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Qualifications\nGood Python knowledge\nAt least two years remaining until graduation", "Haifa")
+        cfg = {"preferred_tracks": ["General software and systems engineering"], "minimum_fit": 50}
+        profile = {"skills": ["Python"], "education": [], "availability": "Immediate"}
+        called = []
+
+        def reviewer(_, payload, schema):
+            called.append("reviewer")
+            self.assertTrue(schema["additionalProperties"] is False)
+            return {"level": "entry", "blocker_ids": [], "uncertain_ids": [], "matches": []}
+
+        def critic(_, payload, schema):
+            called.append("critic")
+            self.assertEqual(payload["proposal"]["matches"], [{"rid": "R1", "eid": "skill.1"}])
+            return {"level": "entry", "blocker_ids": ["R2"], "uncertain_ids": [], "rejected_match_ids": []}
+
+        result = assess(job, cfg, profile, {"projects": []}, reviewer, critic)
+        self.assertEqual(called, ["reviewer", "critic"])
+        self.assertEqual(result["decision"], "reject")
+        self.assertIn("At least two years remaining until graduation", result["gaps"])
 
 
 class SourceTests(unittest.TestCase):
@@ -122,6 +146,45 @@ class PersistenceTests(unittest.TestCase):
         self.assertIn("&lt;b&gt;role", msg.get_body(("html",)).get_content())
         with self.assertRaises(ValueError):
             pdf_bytes(dict(row, pdf_sha="incorrect"), file.parent)
+
+    def add_ready_job(self):
+        self.job["description"] = "Required qualifications\n" + "Solid knowledge of Python and automation. " * 12
+        root = Path(self.temp.name)
+        (root / "output").mkdir()
+        file = root / "output" / "resume.pdf"
+        content = b"%PDF-test bytes"
+        file.write_bytes(content)
+        value = {"job": self.job, "result": {"score": 70, "matches": [], "gaps": []}}
+        with database() as db:
+            job_id = upsert_job(db, self.job, now())
+            db.execute("""UPDATE jobs SET status='ready', assessment=?, cv_file=?, pdf_sha=? WHERE id=?""",
+                       (json_text(value), file.name, hashlib.sha256(content).hexdigest(), job_id))
+        return root
+
+    def test_success_is_delivered_once(self):
+        root = self.add_ready_job()
+        cfg = {"send_email": True, "max_age_days": 14, "mail_batch_size": 5, "allow_worldwide_remote": False,
+               "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
+        with patch("pipeline.CV_ROOT", root), patch("pipeline.STATE", root), patch("pipeline.deliver") as send:
+            send.return_value = "<fixture@job-hunt.local>"
+            self.assertEqual(send_ready(cfg, [], None), "sent")
+            self.assertEqual(send_ready(cfg, [], None), "no verified new matches")
+            send.assert_called_once()
+        with database() as db:
+            self.assertTrue(is_suppressed(db, self.job))
+            self.assertEqual(db.execute("SELECT status FROM deliveries").fetchone()[0], "sent")
+
+    def test_ambiguous_acceptance_is_never_replayed(self):
+        root = self.add_ready_job()
+        cfg = {"send_email": True, "max_age_days": 14, "mail_batch_size": 5, "allow_worldwide_remote": False,
+               "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
+        with patch("pipeline.CV_ROOT", root), patch("pipeline.STATE", root), patch("pipeline.deliver") as send:
+            send.side_effect = DeliveryUncertain()
+            self.assertEqual(send_ready(cfg, [], None), "uncertain")
+            self.assertEqual(send_ready(cfg, [], None), "no verified new matches")
+            send.assert_called_once()
+        with database() as db:
+            self.assertTrue(is_suppressed(db, self.job))
 
 
 if __name__ == "__main__":

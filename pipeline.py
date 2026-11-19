@@ -24,7 +24,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-19.3"
+RATE_VERSION = "2026-11-19.4"
 
 
 def utc_after(**kwargs):
