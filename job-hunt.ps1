@@ -119,7 +119,12 @@ $null = Wait-CvEndpoint 'http://127.0.0.1:5684/healthz'
 $workflow = Join-Path $PSScriptRoot 'n8n/job-hunt.json'
 $marker = Join-Path $PSScriptRoot 'state/workflow.sha256'
 $hash = (Get-FileHash -LiteralPath $workflow).Hash
-if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne $hash) {
+$published = $false
+if ((Test-Path -LiteralPath $marker) -and (Get-Content -LiteralPath $marker -Raw).Trim() -eq $hash) {
+    $activeWorkflows = Invoke-HuntCompose exec -T n8n n8n list:workflow --active=true
+    $published = [bool]($activeWorkflows -match '^localJobHuntV1\|')
+}
+if (-not $published) {
     Invoke-HuntCompose exec -T n8n n8n import:workflow --input=/workflow-import/job-hunt.json | Out-Host
     Invoke-HuntCompose exec -T n8n n8n publish:workflow --id=localJobHuntV1 | Out-Host
     Invoke-HuntCompose restart n8n | Out-Host
