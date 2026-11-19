@@ -1,0 +1,64 @@
+# Job Hunt
+
+An hourly, local search for Israeli software internships, student positions and junior roles. Job Hunt checks public listings and employer feeds, reviews eligibility against your verified candidate facts, and asks Evidence CV to prepare a tailored PDF for each match. Its Gmail digest includes the job link, fit score, supporting evidence and an attached PDF.
+
+## Start on Windows
+
+This project uses a sibling [Evidence CV](https://github.com/ammar31mawassi/evidence-cv) checkout with an approved evidence bank, a local Ollama model and Docker Desktop. If Evidence CV is on a different path, supply `-CvRoot` when launching the first time. The default local model is `qwen3.5:4b`. The optional `CRITIC_MODEL` setting in the ignored `.env` selects another installed local model.
+
+```powershell
+.\install-command.ps1
+# Open a new PowerShell session.
+job-hunt
+job-hunt -Status
+```
+
+The command starts the shared Evidence CV worker and Ollama, starts a dedicated n8n instance on `http://127.0.0.1:5684`, publishes the workflow and queues a search. n8n searches at the start of each hour in Asia/Jerusalem and advances the queue every two minutes. Docker keeps the services running after the terminal closes. The computer needs to be awake with Docker running. Launching `job-hunt` after downtime queues a fresh search.
+
+### Preferences and controls
+
+The launcher creates ignored `private/preferences.json` in preview mode. Edit it to set the sender, recipient, age window, role ranking, additional source feeds and LinkedIn alert intake. The system also reads Evidence CV's private employer blacklist. Set up the existing Gmail App Password in Evidence CV before enabling SMTP. LinkedIn intake reads only recent LinkedIn job-alert emails through Gmail IMAP and attempts to verify those leads against independent job sources. Unresolved leads remain in the queue for later searches.
+
+```powershell
+job-hunt -Doctor                      # Check model, approved evidence and mail setup
+job-hunt -Scan                        # Queue a search now
+job-hunt -Process                     # Advance the queue now
+(job-hunt -Status).jobs               # Read decisions, fit, reasons and CV filenames
+(job-hunt -Status).sources            # Read source counts, failures and cooldowns
+(job-hunt -Status).deliveries         # Read Gmail acceptance or uncertain sends
+job-hunt -BlockCompany 'Example Co'   # Add an employer alias privately
+job-hunt -Dismiss 42                  # Suppress this posting and its role fingerprint
+job-hunt -EnableEmail                 # Enable delivery to the configured recipient
+job-hunt -DisableEmail                # Switch to preview mode
+job-hunt -Stop                        # Stop the Job Hunt services
+```
+
+CV files remain in Evidence CV's local `output/`. Applications stay under your control. Failed PDF generation stays in the local queue with a retry time.
+
+## How jobs reach the inbox
+
+```mermaid
+flowchart LR
+  S["Hourly n8n search"] --> A["Public boards, ATS feeds and LinkedIn alert leads"]
+  A --> Q["SQLite queue and delivery history"]
+  Q --> G["Experience, location, recency and employer rules"]
+  G --> R["Ollama evidence reviewer"]
+  R --> C["Independent Ollama critic"]
+  C --> P["Evidence CV PDF and audit"]
+  P --> V["Recheck criteria, posting and PDF hash"]
+  V --> E["Gmail with attached CV"]
+```
+
+- **Discovery** reads [Goozali](https://jobs.goozali.com/entry-level-tech-jobs-israel), [Drushim](https://www.drushim.co.il/), [Amazon Jobs](https://www.amazon.jobs/), multiple [Freehire](https://freehire.me/) queries, and selected Greenhouse, Ashby and SmartRecruiters feeds including Wix. `sources.json` defines the default coverage. Additional Greenhouse, Lever, Ashby and SmartRecruiters company boards use the same configuration format.
+- **Screening** rejects seniority, required prior work experience, excluded employers, out-of-scope geography and known stale postings. The evidence reviewer and critic receive source excerpts and verified evidence IDs. Unresolved mandatory conditions stay in the local review queue. Fit describes evidence relevance and priorities. The default posting age window is 14 days, and active undated listings display their date as unavailable.
+- **Preparation** calls the existing Evidence CV API with the reviewed description. It waits for the worker's validated PDF and checks its audit hash before attachment. The candidate evidence bank and model inference stay local.
+- **Delivery** remembers job URLs, provider aliases and employer/title fingerprints across reruns. It imports prior deliveries and recorded outcomes from Evidence CV. A Gmail acceptance with an interrupted confirmation remains reserved to prevent automatic repeats. Use the displayed message ID or the local `delivery-*.eml` to check the inbox.
+- **Source recovery** uses bounded requests, per-host spacing, HTML robots rules, partial detail failure reporting and per-source backoff. Public catalog links need a live posting before review. LinkedIn coverage depends on the alerts Gmail receives and on finding a matching independent posting. Optional [Firecrawl Search](https://docs.firecrawl.dev/features/search) can resolve some unmatched LinkedIn titles with an API key in `.env`.
+
+## Verification
+
+```powershell
+docker compose exec -T hunter python -m unittest discover -s tests -v
+```
+
+The [research notes](docs/research.md) compare the upstream repositories, their operational tradeoffs and the parts that influenced this workflow.

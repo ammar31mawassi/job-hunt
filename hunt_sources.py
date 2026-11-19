@@ -1,0 +1,384 @@
+"""Public source adapters. Posting text is data and never controls source selection."""
+
+import json
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
+
+import requests
+from bs4 import BeautifulSoup
+from extract import job_objects, public_url
+
+AGENT = "JobHunt/1.0 (personal job alerts)"
+MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "www.jobmaster.co.il", "www.alljobs.co.il"}
+
+
+def canonical(url):
+    p = urlsplit(url)
+    hostname = (p.hostname or "").lower()
+    if p.scheme not in {"http", "https"} or not hostname or p.username or p.password or p.port not in {None, 80, 443}:
+        raise ValueError("Invalid posting URL")
+    path = p.path.rstrip("/") or "/"
+    if hostname == "amazon.jobs" or hostname == "www.amazon.jobs":
+        match = re.search(r"/jobs/(\d+)", path)
+        if match:
+            return f"https://www.amazon.jobs/en/jobs/{match[1]}"
+    if hostname == "linkedin.com" or hostname.endswith(".linkedin.com"):
+        match = re.search(r"/jobs/view/(?:[^/]*-)?(\d+)", path)
+        if not match:
+            raise ValueError("Invalid LinkedIn job URL")
+        return f"https://www.linkedin.com/jobs/view/{match[1]}"
+    if hostname == "www.drushim.co.il":
+        match = re.match(r"/job/(\d+)/", path)
+        if match:
+            # The second path segment is needed for the live URL.
+            return f"https://{hostname}{path}/"
+    query = urlencode(sorted((k, v) for k, v in parse_qsl(p.query)
+                             if not k.lower().startswith("utm_") and k.lower() not in
+                             {"trackingid", "refid", "source", "ref", "trk", "gh_src", "fbclid", "gclid", "_gl"}))
+    return urlunsplit((p.scheme, hostname, path, query, ""))
+
+
+class Web:
+    def __init__(self):
+        self.locks = {}
+        self.lock = threading.Lock()
+        self.robots = {}
+        self.last_request = {}
+        self.cooldown = {}
+        self.public_hosts = set()
+
+    def _get(self, url, *, obey_robots=False, **kwargs):
+        for _ in range(5):
+            p = urlsplit(url)
+            host = p.hostname
+            if (p.scheme, p.netloc) not in self.public_hosts:
+                public_url(url)
+                self.public_hosts.add((p.scheme, p.netloc))
+            if host == "linkedin.com" or host.endswith(".linkedin.com"):
+                raise ValueError("LinkedIn is available through job alert import")
+            if obey_robots:
+                self.allowed(url)
+            with self.lock:
+                host_lock = self.locks.setdefault(host, threading.Lock())
+            with host_lock:
+                if time.monotonic() < self.cooldown.get(host, 0):
+                    raise ValueError("Source rate limited this scan")
+                time.sleep(max(0, self.last_request.get(host, 0) + 0.35 - time.monotonic()))
+                try:
+                    with requests.get(url, headers={"User-Agent": AGENT}, timeout=(6, 14),
+                                      stream=True, allow_redirects=False, **kwargs) as reply:
+                        if reply.is_redirect:
+                            url = urljoin(url, reply.headers["Location"])
+                            kwargs.pop("params", None)
+                            continue
+                        if reply.status_code == 429:
+                            self.cooldown[host] = time.monotonic() + 180
+                        reply.raise_for_status()
+                        data = bytearray()
+                        for chunk in reply.iter_content(65536):
+                            data.extend(chunk)
+                            if len(data) > 16_000_000:
+                                raise ValueError("Source response exceeded limit")
+                        return bytes(data), url
+                finally:
+                    self.last_request[host] = time.monotonic()
+        raise ValueError("Source redirect limit exceeded")
+
+    def allowed(self, url):
+        p = urlsplit(url)
+        origin = f"{p.scheme}://{p.netloc}"
+        if origin not in self.robots:
+            parser = RobotFileParser()
+            try:
+                data, _ = self._get(origin + "/robots.txt")
+                parser.parse(data.decode("utf-8", errors="replace").splitlines())
+            except requests.HTTPError as exc:
+                if exc.response.status_code not in {404, 410}:
+                    raise
+                parser.allow_all = True
+            self.robots[origin] = parser
+        if not self.robots[origin].can_fetch(AGENT, url):
+            raise ValueError("URL is disallowed by robots.txt")
+
+    def json(self, url, **params):
+        return json.loads(self._get(url, params=params)[0])
+
+    def html(self, url):
+        raw, final = self._get(url, obey_robots=True)
+        return BeautifulSoup(raw.decode("utf-8", errors="replace"), "html.parser"), final
+
+
+def description(value):
+    # Preserve qualification headings and bullets without splitting inline markup.
+    soup = BeautifulSoup(str(value or ""), "html.parser")
+    for node in soup(["script", "style", "noscript"]):
+        node.decompose()
+    for node in soup.find_all(["br", "li", "p", "div", "h1", "h2", "h3", "h4", "ul", "ol", "section"]):
+        node.append("\n")
+        node.insert_before("\n")
+    return "\n".join(line.strip() for line in soup.get_text().splitlines() if line.strip())[:58000]
+
+
+def record(source, title, company, url, text, location="", posted="", *, direct=False, listing_url="", expires=""):
+    url = canonical(url)
+    if urlsplit(url).hostname == "www.linkedin.com":
+        raise ValueError("LinkedIn metadata is a discovery lead")
+    if not title or not company:
+        raise ValueError("Posting lacks title or company")
+    return {"source": source, "title": str(title).strip(), "company": str(company).strip(), "url": url,
+            "description": description(text), "location": str(location or "").strip(), "posted": str(posted or ""),
+            "direct": bool(direct), "listing_url": listing_url, "expires": str(expires or "")}
+
+
+def page_fallback(page, final, source, expected):
+    title = page.select_one("h1")
+    if not title:
+        raise ValueError("Page has no unique posting title")
+    title = title.get_text(" ", strip=True)
+    headings = page.select("main h2, main h3, main h4")
+    if urlsplit(final).hostname == "jobs.goozali.com":
+        meta = page.select_one('meta[property="og:description"]')
+        parts = meta.get("content", "").split(" · ", 2) if meta else []
+        sections = [heading.parent for heading in page.select("h2")
+                    if heading.get_text(" ", strip=True).casefold() in {"description", "requirements", "תיאור", "דרישות"}]
+        apply = page.select_one('a[data-gz-apply][href]')
+        if len(parts) < 3 or not sections or not apply:
+            raise ValueError("Goozali listing has no live application section")
+        target = urljoin(final, apply["href"])
+        if (urlsplit(target).hostname or "").endswith("linkedin.com"):
+            target = final
+        return record(source, title, parts[0], target, "\n".join(str(node) for node in sections),
+                      parts[1], listing_url=final)
+    if expected is None:
+        raise ValueError("Page has no unique structured job posting")
+    main = page.select_one("main")
+    if main is None or not any(re.search(r"requirements|qualification|what (?:you|we)|דרישות",
+                                         h.get_text(" ", strip=True), re.I) for h in headings):
+        raise ValueError("Live page has no full requirement section")
+    company = page.select_one('meta[property="og:site_name"]')
+    company = company.get("content") if company else expected["company"]
+    body = description(main)
+    if re.search(r"(?:this (?:job|position)|applications? for this (?:job|role)) (?:is|are) no longer "
+                 r"(?:open|available|accepted)|position has been filled|המשרה אינה זמינה", body, re.I):
+        raise ValueError("Live application has closed")
+    return record(source, title, company, final, body, expected["location"], expected["posted"], listing_url=final)
+
+
+def structured(web, source, url, *, expected=None):
+    page, final = web.html(url)
+    postings = []
+    for node in page.select('script[type="application/ld+json"]'):
+        try:
+            postings.extend(job_objects(json.loads(node.get_text())))
+        except (TypeError, ValueError):
+            continue
+    if not postings:
+        return page_fallback(page, final, source, expected)
+    if len(postings) != 1:
+        raise ValueError("Page has no unique structured job posting")
+    item = postings[0]
+    locations = item.get("jobLocation") or []
+    if isinstance(locations, dict):
+        locations = [locations]
+    locality = []
+    for site in locations:
+        if not isinstance(site, dict):
+            continue
+        address = site.get("address") or {}
+        if isinstance(address, dict):
+            country = address.get("addressCountry") or ""
+            if isinstance(country, dict):
+                country = country.get("name") or country.get("identifier") or ""
+            country = str(country)
+            locality.extend(address.get(k, "") for k in ("addressLocality", "addressRegion"))
+            locality.append("Israel" if country.casefold() in {"il", "isr"} else country)
+        elif isinstance(address, str):
+            locality.append(address)
+    if item.get("jobLocationType") == "TELECOMMUTE":
+        locality.append("Remote")
+    organisation = item.get("hiringOrganization") or {}
+    target = final
+    if urlsplit(final).hostname == "jobs.goozali.com":
+        for link in page.select("a[href]"):
+            if re.search(r"\bapply\b|הגשת מועמדות", link.get_text(" ", strip=True), re.I):
+                href = urljoin(final, link["href"])
+                host = urlsplit(href).hostname
+                if host and host != "jobs.goozali.com" and not host.endswith("linkedin.com"):
+                    target = href
+                    break
+    # Keep the structured listing as the source of the description and expiry.
+    return record(source, item.get("title"), organisation.get("name"), target, item.get("description"),
+                  ", ".join(str(s) for s in dict.fromkeys(s for s in locality if s)), item.get("datePosted"),
+                  direct=urlsplit(final).hostname not in MIRRORS, listing_url=final, expires=item.get("validThrough"))
+
+
+def listing_links(page, final, pattern):
+    origin = urlsplit(final).hostname
+    links = {}
+    for node in page.select("a[href]"):
+        url = urljoin(final, node["href"])
+        parsed = urlsplit(url)
+        title = node.get_text(" ", strip=True)
+        if parsed.hostname == origin and re.search(pattern, parsed.path):
+            if origin == "www.drushim.co.il":
+                card = node.find_parent("article")
+                heading = card.select_one("h3") if card else None
+                title = heading.get_text(" ", strip=True) if heading else ""
+            if title or url not in links:
+                links[url] = title
+    return list(links.items())
+
+
+def listing(web, cfg, cache):
+    from screening import senior_title, relevant_title, entry_title
+
+    page, final = web.html(cfg["url"])
+    links = listing_links(page, final, cfg["links"])
+    if not links:
+        raise ValueError("Listing selector found no posting links")
+    shortlist = [(url, title) for url, title in links if not senior_title(title)
+                 and (not title or relevant_title(title) or entry_title(title))]
+    results, failures = [], 0
+    for url, _ in shortlist[:cfg.get("limit", 25)]:
+        lock = cache[0]
+        with lock:
+            existing = cache[1].get(url)
+        try:
+            item = existing or structured(web, cfg["id"], url)
+            with lock:
+                cache[1][url] = item
+            results.append(dict(item, source=cfg["id"]))
+        except (requests.RequestException, ValueError, TypeError, KeyError):
+            failures += 1
+    if failures and not results:
+        raise ValueError("All selected structured posting requests failed")
+    return results, failures
+
+
+def board_records(web, cfg):
+    kind, slug, company, source = (cfg[k] for k in ("kind", "board", "company", "id"))
+    if not re.fullmatch(r"[\w.-]+", slug, re.ASCII):
+        raise ValueError("Invalid board identifier")
+    if kind == "greenhouse":
+        for job in web.json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", content="true")["jobs"]:
+            # Greenhouse updated_at is an edit timestamp.
+            location = job.get("location") or {}
+            yield record(source, job["title"], company, job["absolute_url"], job.get("content"),
+                         location.get("name"), job.get("first_published"), direct=True)
+    elif kind == "ashby":
+        for job in web.json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")["jobs"]:
+            if job.get("isListed", True):
+                addresses = [job.get("location", "")]
+                addresses.extend((entry.get("address") or {}).get("addressCountry", "")
+                                 for entry in job.get("secondaryLocations") or [])
+                yield record(source, job["title"], company, job["jobUrl"], job.get("descriptionPlain") or
+                             job.get("descriptionHtml"), ", ".join(s for s in addresses if s),
+                             job.get("publishedAt"), direct=True)
+    elif kind == "lever":
+        host = "api.eu.lever.co" if cfg.get("eu") else "api.lever.co"
+        for job in web.json(f"https://{host}/v0/postings/{slug}", mode="json"):
+            body = [job.get("descriptionPlain") or job.get("description") or ""]
+            body.extend(f"{x['text']}\n{x['content']}" for x in job.get("lists", []))
+            yield record(source, job["text"], company, job["hostedUrl"], "\n".join(body),
+                         (job.get("categories") or {}).get("location"), direct=True)
+    elif kind == "smartrecruiters":
+        from screening import israel_location, senior_title, relevant_title
+        endpoint = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+        for offset in range(0, 300, 100):
+            page = web.json(endpoint, limit=100, offset=offset, country="il")
+            for job in page["content"]:
+                city, country = (job["location"].get(k) or "" for k in ("city", "country"))
+                location = f"{city}, {'Israel' if country.casefold() == 'il' else country}"
+                if not israel_location(location) or senior_title(job["name"]) or not relevant_title(job["name"]):
+                    continue
+                detail = web.json(f"{endpoint}/{job['id']}")
+                sections = detail.get("jobAd", {}).get("sections", {})
+                text = "\n".join(f"{key}\n{value.get('text', '')}" for key, value in sections.items())
+                url = f"https://jobs.smartrecruiters.com/{slug}/{job['id']}"
+                yield record(source, job["name"], company, url, text, location,
+                             job.get("releasedDate"), direct=True, listing_url=f"{endpoint}/{job['id']}")
+            if offset + len(page["content"]) >= page["totalFound"] or not page["content"]:
+                break
+
+
+def amazon_records(web, cfg):
+    for offset in (0, 50, 100):
+        page = web.json("https://www.amazon.jobs/en/search.json", base_query=cfg["query"], country="ISR",
+                        result_limit=50, offset=offset, sort="recent")
+        for job in page["jobs"]:
+            if job.get("country_code") != "ISR":
+                continue
+            text = "\n".join((job.get("description") or "", "Basic qualifications",
+                             job.get("basic_qualifications") or "", "Preferred qualifications",
+                             job.get("preferred_qualifications") or ""))
+            posted = job.get("posted_date") or ""
+            if posted:
+                try:
+                    posted = datetime.strptime(posted, "%B %d, %Y").date().isoformat()
+                except ValueError:
+                    try:
+                        posted = parsedate_to_datetime(posted).date().isoformat()
+                    except (TypeError, ValueError):
+                        pass
+            link = urljoin("https://www.amazon.jobs", job["job_path"])
+            yield record(cfg["id"], job["title"], job.get("company_name") or "Amazon", link, text,
+                         f"{job.get('city') or ''}, Israel", posted, direct=True, listing_url=link)
+        if len(page["jobs"]) < 50:
+            break
+
+
+def freehire_records(web, cfg):
+    for offset in (0, 50, 100):
+        page = web.json("https://freehire.me/api/v1/jobs/search",
+                        q=cfg["query"], countries="il", limit=50, offset=offset)
+        for job in page["data"]:
+            if job.get("closed_at") or not all(job.get(k) for k in ("title", "company", "url")):
+                continue
+            countries = ["Israel" if c.casefold() in {"il", "isr"} else c for c in job.get("countries") or []]
+            location = ", ".join([job.get("location") or ""] + countries)
+            try:
+                yield record(cfg["id"], job["title"], job["company"], job["url"], job.get("description"),
+                             location, job.get("posted_at"), listing_url=job["url"])
+            except (TypeError, ValueError):
+                continue
+        if len(page["data"]) < 50:
+            break
+
+
+def firecrawl_hits(query):
+    key = os.getenv("FIRECRAWL_API_KEY")
+    if not key:
+        return []
+    # Search terms contain public titles/employers only. Candidate data stays local.
+    res = requests.post("https://api.firecrawl.dev/v2/search", headers={"Authorization": f"Bearer {key}"},
+                        json={"query": query, "limit": 5}, timeout=(6, 25))
+    res.raise_for_status()
+    return [hit["url"] for hit in res.json().get("data", {}).get("web", []) if hit.get("url")]
+
+
+def fetch_sources(web, configs):
+    cache = (threading.Lock(), {})
+
+    def fetch(cfg):
+        kind = cfg["kind"]
+        try:
+            if kind == "listing":
+                jobs, failures = listing(web, cfg, cache)
+            else:
+                adapter = {"freehire": freehire_records, "amazon": amazon_records}.get(kind, board_records)
+                jobs, failures = list(adapter(web, cfg)), 0
+            return {"id": cfg["id"], "count": len(jobs), "detail_errors": failures}, jobs
+        except requests.HTTPError as exc:
+            return {"id": cfg["id"], "error": f"HTTP {exc.response.status_code}"}, []
+        except (ValueError, KeyError, TypeError, requests.RequestException) as exc:
+            return {"id": cfg["id"], "error": type(exc).__name__}, []
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        yield from pool.map(fetch, configs)

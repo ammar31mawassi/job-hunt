@@ -1,0 +1,140 @@
+"""Read LinkedIn's own alert emails and deliver reviewed matches through Gmail."""
+
+import email
+import hashlib
+import html
+import imaplib
+import json
+import smtplib
+import ssl
+from contextlib import suppress
+from email import policy
+from email.message import EmailMessage
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+from digest_mail import DeliveryUncertain
+from hunt_sources import canonical
+from screening import relevant_title, senior_title
+
+
+def credentials(cfg):
+    path = Path(cfg.get("smtp_credentials", "/cv/private/mail-secrets/smtp.json"))
+    token = json.loads(path.read_text(encoding="utf-8-sig"))
+    if token["username"].casefold() != cfg["mail"]["sender"].casefold():
+        raise ValueError("Configured sender differs from the authorized Gmail account")
+    return token["username"], token["password"].replace(" ", "")
+
+
+def linkedin_links(content):
+    result = {}
+    for link in BeautifulSoup(content, "html.parser").select("a[href]"):
+        title = link.get_text(" ", strip=True)
+        if not title or not relevant_title(title) or senior_title(title):
+            continue
+        try:
+            url = canonical(link["href"])
+        except ValueError:
+            continue
+        if urlsplit(url).hostname == "www.linkedin.com":
+            parent = link.find_parent("td")
+            company = ""
+            if parent:
+                remainder = parent.get_text(" ", strip=True).removeprefix(title).strip()
+                if " · " in remainder:
+                    company = remainder.split(" · ", 1)[0].strip()
+            result[url] = {"title": title, "company": company}
+    return result
+
+
+def linkedin_alerts(cfg):
+    username, password = credentials(cfg)
+    result = {}
+    with imaplib.IMAP4_SSL("imap.gmail.com", ssl_context=ssl.create_default_context(), timeout=15) as mailbox:
+        mailbox.login(username, password)
+        if mailbox.select("INBOX", readonly=True)[0] != "OK":
+            raise RuntimeError("Gmail inbox unavailable")
+        query = f'"newer_than:{cfg["max_age_days"]}d from:jobalerts-noreply@linkedin.com"'
+        status, data = mailbox.uid("SEARCH", "X-GM-RAW", query)
+        if status != "OK":
+            raise RuntimeError("Gmail alert query failed")
+        for uid in reversed(data[0].split()[-18:]):
+            status, response = mailbox.uid("FETCH", uid, "(BODY.PEEK[]<0.1500000>)")
+            if status != "OK" or not response or not isinstance(response[0], tuple):
+                continue
+            message = email.message_from_bytes(response[0][1], policy=policy.default)
+            if email.utils.parseaddr(str(message["From"]))[1].casefold() != "jobalerts-noreply@linkedin.com":
+                continue
+            body = message.get_body(preferencelist=("html",))
+            if body:
+                result.update(linkedin_links(body.get_content()))
+    return result
+
+
+def pdf_bytes(row, cv_output):
+    filename = row["cv_file"] or ""
+    if Path(filename).name != filename or not filename.endswith(".pdf") or chr(92) in filename:
+        raise ValueError("Unexpected CV filename")
+    with (cv_output / filename).open("rb") as file:
+        raw = file.read(8_000_001)
+    if not raw.startswith(b"%PDF-") or len(raw) > 8_000_000 or hashlib.sha256(raw).hexdigest() != row["pdf_sha"]:
+        raise ValueError("Prepared CV does not match the validated PDF")
+    return raw
+
+
+def digest(picks, mail, delivery_id):
+    msg = EmailMessage()
+    msg["From"], msg["To"] = mail["sender"], mail["recipient"]
+    msg["Subject"] = f"Job Hunt · {len(picks)} new {'match' if len(picks) == 1 else 'matches'} with CVs"
+    msg["Message-ID"] = f"<{delivery_id}@job-hunt.local>"
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    text = ["New jobs with CVs", "", "Fit describes how closely the posting matches your verified evidence."]
+    cards = []
+    esc = html.escape
+    for index, (row, job, assessment, raw) in enumerate(picks, 1):
+        title = f"{job['title']} · {job['company']}"
+        posted = job["posted"][:10] if job["posted"] else "Date unavailable"
+        filename = f"{index:02d}-{row['cv_file']}"
+        strengths = assessment["matches"][:3]
+        gaps = assessment["gaps"][:3]
+        text += ["", f"{title} · {assessment['score']}/100", f"{job['location']} · {posted}", job["url"],
+                 *[f"• {m['requirement']} → {m['evidence']}" for m in strengths],
+                 *[f"Verify: {gap}" for gap in gaps], f"Attached CV: {filename}"]
+        points = "".join(f"<li>{esc(m['requirement'])}<br><span style='color:#475569'>{esc(m['evidence'])}</span></li>"
+                         for m in strengths)
+        points += "".join(f"<li><strong>Verify</strong> {esc(gap)}</li>" for gap in gaps)
+        cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin:0 0 16px">
+          <p style="margin:0;color:#155e75;font-weight:700">{assessment['score']}/100 fit</p>
+          <h2 style="margin:6px 0;font-size:20px">{esc(title)}</h2>
+          <p style="margin:6px 0;color:#475569">{esc(job['location'])} · {esc(posted)}</p>
+          <ul style="padding-left:24px;line-height:1.5">{points}</ul>
+          <p><a style="color:#075985;font-weight:700" href="{esc(job['url'], quote=True)}">Open job posting</a></p>
+          <p style="margin-bottom:0;font-size:13px;color:#475569">Attached CV · {esc(filename)}</p></section>""")
+    msg.set_content("\n".join(text))
+    msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
+      <main style="max-width:680px;margin:auto;padding:18px"><h1 style="font-size:28px">New jobs with CVs</h1>
+      <p style="color:#475569">Fit describes how closely the posting matches your verified evidence.</p>
+      {''.join(cards)}</main></body></html>""", subtype="html")
+    for index, (row, _, _, raw) in enumerate(picks, 1):
+        msg.add_attachment(raw, maintype="application", subtype="pdf", filename=f"{index:02d}-{row['cv_file']}")
+    return msg
+
+
+def deliver(msg, cfg):
+    username, password = credentials(cfg)
+    server = smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=40)
+    try:
+        server.login(username, password)
+        try:
+            refused = server.send_message(msg)
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
+        except (smtplib.SMTPDataError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused):
+            raise
+        except (OSError, smtplib.SMTPException) as exc:
+            raise DeliveryUncertain("Gmail acceptance is unknown") from exc
+    finally:
+        with suppress(OSError, smtplib.SMTPException):
+            server.close()
+    return msg["Message-ID"]

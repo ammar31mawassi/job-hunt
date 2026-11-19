@@ -1,0 +1,21 @@
+{
+  "max_age_days": 14,
+  "minimum_fit": 50,
+  "max_assess_per_tick": 3,
+  "max_pdfs_per_tick": 3,
+  "mail_batch_size": 5,
+  "allow_worldwide_remote": false,
+  "send_email": false,
+  "linkedin_alerts": false,
+  "preferred_tracks": [
+    "AI software and ML engineering",
+    "Backend and full-stack engineering",
+    "General software and systems engineering",
+    "QA automation, software verification and DevOps"
+  ],
+  "mail": {"sender":"sender@example.com", "recipient":"recipient@example.com"},
+  "additional_sources": [],
+  "disabled_sources": [],
+  "blocked_companies": [],
+  "prior_urls": []
+}

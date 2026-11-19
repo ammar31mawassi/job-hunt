@@ -1,0 +1,18 @@
+{
+  "id": "localJobHuntV1",
+  "name": "Job Hunt · Search, qualify, prepare and deliver",
+  "active": false,
+  "settings": {"executionOrder":"v1","timezone":"Asia/Jerusalem"},
+  "nodes": [
+    {"id":"manual","name":"Search manually","type":"n8n-nodes-base.manualTrigger","typeVersion":1,"position":[0,-120],"parameters":{}},
+    {"id":"hourly","name":"Search sources each hour","type":"n8n-nodes-base.scheduleTrigger","typeVersion":1.2,"position":[0,80],"parameters":{"rule":{"interval":[{"field":"cronExpression","expression":"0 * * * *"}]}}},
+    {"id":"scan","name":"Collect and deduplicate jobs","type":"n8n-nodes-base.httpRequest","typeVersion":4.2,"position":[260,0],"parameters":{"method":"POST","url":"http://hunter:8024/run/scan","sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-Hunt-Token","value":"={{ $env.HUNT_TOKEN }}"}]},"options":{"timeout":10000}}},
+    {"id":"tick","name":"Advance queued jobs every 2 minutes","type":"n8n-nodes-base.scheduleTrigger","typeVersion":1.2,"position":[0,320],"parameters":{"rule":{"interval":[{"field":"minutes","minutesInterval":2}]}}},
+    {"id":"process","name":"Review fit, prepare CVs and send matches","type":"n8n-nodes-base.httpRequest","typeVersion":4.2,"position":[260,320],"parameters":{"method":"POST","url":"http://hunter:8024/run/process","sendHeaders":true,"headerParameters":{"parameters":[{"name":"X-Hunt-Token","value":"={{ $env.HUNT_TOKEN }}"}]},"options":{"timeout":10000}}}
+  ],
+  "connections": {
+    "Search manually":{"main":[[{"node":"Collect and deduplicate jobs","type":"main","index":0}]]},
+    "Search sources each hour":{"main":[[{"node":"Collect and deduplicate jobs","type":"main","index":0}]]},
+    "Advance queued jobs every 2 minutes":{"main":[[{"node":"Review fit, prepare CVs and send matches","type":"main","index":0}]]}
+  }
+}

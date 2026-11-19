@@ -1,0 +1,22 @@
+[
+  {"kind":"listing","id":"goozali-entry","url":"https://jobs.goozali.com/entry-level-tech-jobs-israel","links":"^/jobs/[0-9a-f-]{36}$","limit":25},
+  {"kind":"listing","id":"goozali-software","url":"https://jobs.goozali.com/software-engineering-jobs-israel","links":"^/jobs/[0-9a-f-]{36}$","limit":25},
+  {"kind":"listing","id":"goozali-home","url":"https://jobs.goozali.com/","links":"^/jobs/[0-9a-f-]{36}$","limit":25},
+  {"kind":"listing","id":"drushim-junior","url":"https://www.drushim.co.il/jobs/search/Junior/","links":"^/job/[0-9]+/[a-z0-9]+/?$","limit":25},
+  {"kind":"listing","id":"drushim-software-student","url":"https://www.drushim.co.il/jobs/search/%D7%A1%D7%98%D7%95%D7%93%D7%A0%D7%98%20%D7%AA%D7%95%D7%9B%D7%A0%D7%94/","links":"^/job/[0-9]+/[a-z0-9]+/?$","limit":25},
+  {"kind":"amazon","id":"amazon-israel-student","query":"student"},
+  {"kind":"amazon","id":"amazon-israel-intern","query":"intern"},
+  {"kind":"greenhouse","id":"wiz","board":"wizinc","company":"Wiz"},
+  {"kind":"greenhouse","id":"jfrog","board":"jfrog","company":"JFrog"},
+  {"kind":"greenhouse","id":"similarweb","board":"similarweb","company":"Similarweb"},
+  {"kind":"greenhouse","id":"forter","board":"forter","company":"Forter"},
+  {"kind":"greenhouse","id":"datarails","board":"datarails","company":"Datarails"},
+  {"kind":"ashby","id":"finout","board":"finout","company":"Finout"},
+  {"kind":"smartrecruiters","id":"wix","board":"Wix2","company":"Wix"},
+  {"kind":"freehire","id":"freehire-student","query":"student"},
+  {"kind":"freehire","id":"freehire-intern","query":"software intern"},
+  {"kind":"freehire","id":"freehire-junior","query":"junior software"},
+  {"kind":"freehire","id":"freehire-entry","query":"entry level software"},
+  {"kind":"freehire","id":"freehire-automation","query":"automation student"},
+  {"kind":"freehire","id":"freehire-hebrew","query":"סטודנט תוכנה"}
+]

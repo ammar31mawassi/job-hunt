@@ -1,0 +1,128 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from hunt_mail import digest, linkedin_links, pdf_bytes
+from hunt_sources import canonical, description, record
+from screening import initial_gate, qualifications, required_tenure
+from storage import database, is_suppressed, job_keys, role_key, suppress, upsert_job
+
+
+class ScreeningTests(unittest.TestCase):
+    def test_experience_and_preference(self):
+        for body in (
+            "Requirements\n1+ years of professional experience",
+            "Basic qualifications\nTwo years of software experience",
+            "Qualifications\n2–3 years developing backend services",
+            "דרישות\nניסיון של שנתיים בפיתוח תוכנה",
+            "דרישות:\nניסיון קודם בתעשייה - חובה",
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(required_tenure(qualifications(body)))
+        for body in (
+            "Required qualifications\n0–2 years of experience",
+            "Minimum qualifications\nNo professional experience required",
+            "Basic Qualifications\nKnowledge of Python\nPreferred Qualifications\n2 years of work experience",
+            "Requirements\nAt least 2 years remaining until graduation",
+            "דרישות\nשנתיים ניסיון - יתרון",
+            "Qualifications\nExperience with coursework or personal projects",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(required_tenure(qualifications(body)))
+
+    def test_date_geography_and_employer(self):
+        job = record("board", "Backend Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Qualifications\n" + "Working knowledge of Python and REST API concepts. " * 10,
+                     "Tel Aviv", "2026-11-16")
+        cfg = {"max_age_days": 14, "allow_worldwide_remote": False}
+        now = datetime(2026, 11, 19, tzinfo=timezone.utc)
+        self.assertIsNone(initial_gate(job, cfg, [], now=now))
+        self.assertEqual(initial_gate(job, cfg, ["violet labs"], now=now), "Employer excluded")
+        self.assertEqual(initial_gate(dict(job, location="Chicago, IL"), cfg, [], now=now),
+                         "Israel work location is unconfirmed")
+        self.assertIn("older", initial_gate(dict(job, posted="2026-09-01"), cfg, [], now=now))
+        self.assertEqual(initial_gate(dict(job, title="Senior Backend Software Intern"), cfg, [], now=now),
+                         "Senior or management title")
+
+
+class SourceTests(unittest.TestCase):
+    def test_preserve_inline_html(self):
+        self.assertEqual(description("<h3>Requirements</h3><ul><li>1+ <b>years</b> of experience</li></ul>"),
+                         "Requirements\n1+ years of experience")
+
+    def test_aliases(self):
+        self.assertEqual(canonical("https://amazon.jobs/en/jobs/1234/test?utm_source=mirror"),
+                         "https://www.amazon.jobs/en/jobs/1234")
+        self.assertEqual(canonical("https://www.linkedin.com/comm/jobs/view/123456?trk=mail"),
+                         "https://www.linkedin.com/jobs/view/123456")
+        self.assertEqual(canonical("https://example.org/jobs?id=4&ref=mirror"), "https://example.org/jobs?id=4")
+        with self.assertRaises(ValueError):
+            canonical("https://example.org:9000/jobs")
+
+    def test_alerts_are_leads_and_ignore_senior(self):
+        content = """
+            <table><tr><td><a href="https://www.linkedin.com/comm/jobs/view/123/">Software Intern</a>
+            <p>Violet Labs · Haifa</p></td></tr></table>
+            <a href="https://www.linkedin.com/comm/jobs/view/456/">Senior Software Engineer</a>
+            <a href="https://unrelated.example/jobs/1">Junior Software Engineer</a>
+        """
+        self.assertEqual(linkedin_links(content), {"https://www.linkedin.com/jobs/view/123":
+                                                  {"title": "Software Intern", "company": "Violet Labs"}})
+
+
+class PersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.patch = patch("storage.STATE", Path(self.temp.name))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                          "Requirements\nPython", "Israel", direct=True)
+
+    def test_authoritative_snapshot_keeps_assessment_and_adds_aliases(self):
+        mirror = dict(self.job, source="goozali", direct=False, listing_url="https://jobs.goozali.com/jobs/1",
+                      description="Mirror content")
+        with database() as db:
+            job_id = upsert_job(db, self.job, "2026-11-19T10:00:00+00:00")
+            db.execute("UPDATE jobs SET status='ready',cv_id='fake' WHERE id=?", (job_id,))
+            upsert_job(db, self.job, "2026-11-19T11:00:00+00:00")
+            self.assertEqual(upsert_job(db, mirror, "2026-11-19T11:00:00+00:00"), job_id)
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self.assertEqual((row["status"], row["cv_id"]), ("ready", "fake"))
+            self.assertEqual(json.loads(row["payload"]), self.job)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM aliases").fetchone()[0], 2)
+
+    def test_new_text_requeues_but_delivered_role_remains_suppressed(self):
+        with database() as db:
+            job_id = upsert_job(db, self.job, "2026-11-19T10:00:00+00:00")
+            db.execute("UPDATE jobs SET status='ready',cv_id='fake' WHERE id=?", (job_id,))
+            upsert_job(db, dict(self.job, description="New posting content"), "2026-11-19T11:00:00+00:00")
+            row = db.execute("SELECT status,cv_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self.assertEqual(tuple(row), ("new", None))
+            suppress(db, [*job_keys(self.job), role_key(self.job)], "sent")
+        with database() as db:
+            self.assertTrue(is_suppressed(db, dict(self.job, url="https://example.net/jobs/copy")))
+            self.assertFalse(is_suppressed(db, dict(self.job, url="https://example.net/jobs/2", title="AI Intern")))
+
+    def test_email_contains_only_verified_pdf_and_escaped_content(self):
+        content = b"%PDF-test bytes"
+        file = Path(self.temp.name) / "resume.pdf"
+        file.write_bytes(content)
+        row = {"cv_file": file.name, "pdf_sha": hashlib.sha256(content).hexdigest()}
+        raw = pdf_bytes(row, file.parent)
+        score = {"score": 75, "matches": [{"requirement": "<b>role</b>", "evidence": "Python"}], "gaps": []}
+        msg = digest([(row, self.job, score, raw)],
+                     {"sender": "sender@example.com", "recipient": "recipient@example.com"}, "sample")
+        self.assertEqual(next(msg.iter_attachments()).get_payload(decode=True), content)
+        self.assertIn("&lt;b&gt;role", msg.get_body(("html",)).get_content())
+        with self.assertRaises(ValueError):
+            pdf_bytes(dict(row, pdf_sha="incorrect"), file.parent)
+
+
+if __name__ == "__main__":
+    unittest.main()

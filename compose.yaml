@@ -1,0 +1,57 @@
+name: job-hunt
+services:
+  hunter:
+    image: ${CV_WORKER_IMAGE:-evidence-cv-worker:latest}
+    restart: unless-stopped
+    working_dir: /hunt
+    command: ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "8024"]
+    environment:
+      PYTHONPATH: /hunt:/cv
+      SOURCE_DIR: /cv/private
+      CV_URL: http://worker:8012
+      OLLAMA_URL: http://ollama:11434
+      HUNT_TOKEN: ${HUNT_TOKEN:?Run job-hunt.ps1 to initialize local settings}
+      CRITIC_MODEL: ${CRITIC_MODEL:-}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
+    volumes:
+      - ./:/hunt:ro
+      - ./state:/hunt/state
+      - ./private:/hunt/private:ro
+      - ${CV_ROOT:?Set CV_ROOT in .env}:/cv:ro
+    ports:
+      - "127.0.0.1:8024:8024"
+    networks: [default, cv]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8024/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.40.7
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Jerusalem
+      GENERIC_TIMEZONE: Asia/Jerusalem
+      N8N_HOST: localhost
+      N8N_PORT: "5684"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false"
+      HUNT_TOKEN: ${HUNT_TOKEN:?Run job-hunt.ps1 to initialize local settings}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n:/workflow-import:ro
+    ports:
+      - "127.0.0.1:5684:5684"
+    depends_on:
+      hunter:
+        condition: service_healthy
+volumes:
+  n8n_data:
+networks:
+  cv:
+    external: true
+    name: evidence-cv_default
