@@ -273,8 +273,12 @@ def cv_status(cfg):
                     raise ValueError("Evidence CV returned an invalid completed result")
                 audit = json.loads((CV_ROOT / "output" / Path(name).with_suffix(".audit.json")).read_text(encoding="utf-8"))
                 pdf_sha = audit["pdf_sha256"]
-                if audit["job_url"] != json.loads(row["assessment"])["job"]["url"]:
-                    raise ValueError("CV audit belongs to a different posting")
+                reviewed = json.loads(row["assessment"])["job"]
+                identity = audit["analysis"]
+                if audit["job_url"] != reviewed["url"] or role_key(identity) != role_key(reviewed):
+                    db.execute("UPDATE jobs SET status='qualified',cv_id=NULL WHERE id=?", (row["id"],))
+                    note_retry(db, row, "Evidence CV: posting identity differs from the reviewed role")
+                    continue
                 pdf_bytes({"cv_file": name, "pdf_sha": pdf_sha}, CV_ROOT / "output")
                 db.execute("""UPDATE jobs SET status='ready',cv_file=?,pdf_sha=?,attempts=0,retry_after=NULL,detail=NULL
                              WHERE id=?""", (name, pdf_sha, row["id"]))
@@ -302,9 +306,11 @@ def queue_cvs(cfg, blocked):
         try:
             if len(job["description"]) < 350:
                 raise ValueError("Description too short for Evidence CV")
-            text = f"{job['title']}\n{job['company']}\n{job['location']}\n{job['description']}"
-            response = requests.post(f"{CV_URL}/jobs", json={"url": job["url"], "description": text},
-                                     timeout=(4, 12))
+            submission = {"url": job["url"]}
+            if not (row["attempts"] % 2 and re.search(r"title|company|posting identity|quote", row["detail"] or "", re.I)):
+                submission["description"] = (f"Job title: {job['title']}\nEmployer: {job['company']}\n"
+                                             f"Location: {job['location']}\nJob description\n{job['description']}")
+            response = requests.post(f"{CV_URL}/jobs", json=submission, timeout=(4, 12))
             response.raise_for_status()
             cv_id = response.json()["id"]
             if not re.fullmatch(r"[a-f0-9]{32}", cv_id):

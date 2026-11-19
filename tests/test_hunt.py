@@ -118,6 +118,8 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(canonical("https://www.linkedin.com/comm/jobs/view/123456?trk=mail"),
                          "https://www.linkedin.com/jobs/view/123456")
         self.assertEqual(canonical("https://example.org/jobs?id=4&ref=mirror"), "https://example.org/jobs?id=4")
+        workday = {"url": "https://violet.wd5.myworkdayjobs.com/en-US/External/job/Haifa/Software-Intern_12345"}
+        self.assertIn("workday:violet:12345", job_keys(workday))
         with self.assertRaises(ValueError):
             canonical("https://example.org:9000/jobs")
 
