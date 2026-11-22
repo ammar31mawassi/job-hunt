@@ -1,6 +1,7 @@
 """Public source adapters. Posting text is data and never controls source selection."""
 
 import json
+import html
 import os
 import re
 import threading
@@ -126,6 +127,16 @@ def description(value):
     return "\n".join(line.strip() for line in soup.get_text().splitlines() if line.strip())[:58000]
 
 
+def greenhouse_description(value):
+    value = str(value or "")
+    # The public API may entity-encode the whole HTML description.
+    for _ in range(2):
+        if not re.match(r"\s*&(?:amp;)?lt;[a-z]", value, re.I):
+            break
+        value = html.unescape(value)
+    return value
+
+
 def record(source, title, company, url, text, location="", posted="", *, direct=False, listing_url="", expires=""):
     url = canonical(url)
     if urlsplit(url).hostname == "www.linkedin.com":
@@ -208,8 +219,52 @@ class PostingClosed(ValueError):
     pass
 
 
+def greenhouse_posting(web, job):
+    match = re.fullmatch(r"/([a-z0-9_-]+)/jobs/([0-9]+)/?", urlsplit(job["url"]).path, re.I)
+    if not match:
+        raise ValueError("Unrecognized Greenhouse posting path")
+    board, job_id = match.groups()
+    try:
+        item = web.json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{job_id}")
+    except requests.HTTPError as exc:
+        if exc.response.status_code in {404, 410}:
+            raise PostingClosed("Greenhouse no longer lists the job") from exc
+        raise
+    if str(item.get("id")) != job_id:
+        raise ValueError("Greenhouse returned a different posting ID")
+    return record(job["source"], item["title"], item.get("company_name"), item["absolute_url"],
+                  greenhouse_description(item.get("content")), (item.get("location") or {}).get("name"),
+                  item.get("first_published"), listing_url=job["listing_url"],
+                  expires=item.get("application_deadline"))
+
+
+def comeet_posting(page, final, source):
+    uid = urlsplit(final).path.rstrip("/").rsplit("/", 1)[-1]
+    for node in page.select("script:not([src])"):
+        script = node.get_text()
+        match = re.search(r"(?m)^\s*POSITION_DATA\s*=\s*(?=\{)", script)
+        if not match:
+            continue
+        item, _ = json.JSONDecoder().raw_decode(script[match.end():])
+        if item.get("uid") != uid or item.get("is_internal") is not False:
+            raise ValueError("Comeet did not confirm the public posting ID")
+        fields = (item.get("custom_fields") or {}).get("details") or []
+        body = "\n".join(f"{field['name']}\n{field['value']}" for field in fields
+                         if field.get("name") and field.get("value"))
+        if not body:
+            raise ValueError("Comeet public posting has no description")
+        location = item.get("location") or {}
+        country = location.get("country") or ""
+        place = ", ".join(filter(None, (location.get("name"), "Israel" if country == "IL" else country)))
+        return record(source, item["name"], item["company_name"], final, body, place, listing_url=final)
+    raise ValueError("Comeet page has no public posting data")
+
+
 def structured(web, source, url, *, expected=None):
     page, final = web.html(url)
+    parsed = urlsplit(final)
+    if parsed.hostname in {"comeet.com", "comeet.co", "www.comeet.com", "www.comeet.co"} and parsed.path.startswith("/jobs/"):
+        return comeet_posting(page, final, source)
     postings = []
     for node in page.select('script[type="application/ld+json"]'):
         try:
@@ -308,7 +363,7 @@ def board_records(web, cfg):
         for job in web.json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", content="true")["jobs"]:
             # Greenhouse updated_at is an edit timestamp.
             location = job.get("location") or {}
-            yield record(source, job["title"], company, job["absolute_url"], job.get("content"),
+            yield record(source, job["title"], company, job["absolute_url"], greenhouse_description(job.get("content")),
                          location.get("name"), job.get("first_published"), direct=True)
     elif kind == "ashby":
         for job in web.json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")["jobs"]:

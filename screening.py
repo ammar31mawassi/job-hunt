@@ -259,7 +259,10 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
         text = requirement["text"]
         anchored = tools(text)
         literal = re.fullmatch(r"(?:technical skill\s*[-:]\s*|knowledge of\s+)([^.!?]+)[.!]?", text, re.I)
-        if len(anchored) == 1 and literal and literal[1].casefold() in anchored:
+        name = literal[1].strip().casefold() if literal else ""
+        if name in {"linux os", "linux operating system"}:
+            name = "linux"
+        if len(anchored) == 1 and name in anchored:
             eid = verified_skills.get(next(iter(anchored)))
             if eid in evidence:
                 exact_skill[rid] = eid

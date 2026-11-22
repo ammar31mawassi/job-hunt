@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
-from hunt_sources import PostingClosed, canonical, description, record, workday_posting
-from pipeline import send_ready
+from hunt_sources import PostingClosed, canonical, comeet_posting, description, greenhouse_posting, record, workday_posting
+from pipeline import defer_verification, send_ready
 from screening import assess, completed_degree_blocker, initial_gate, model_items, qualifications, required_tenure
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
@@ -106,8 +107,42 @@ class ScreeningTests(unittest.TestCase):
             with self.subTest(statement=statement):
                 self.assertIsNone(completed_degree_blocker({"description": f"Required qualifications\n{statement}"}, profile))
 
+    def test_linux_os_is_grounded_in_verified_linux_skill(self):
+        job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Qualifications\nKnowledge of Linux OS.", "Haifa")
+        cfg = {"preferred_tracks": ["General software and systems engineering"], "minimum_fit": 50}
+        profile = {"skills": ["Linux"], "education": [], "availability": "Immediate"}
+        base = {"level": "entry", "blocker_ids": [], "uncertain_ids": []}
+        result = assess(job, cfg, profile, {"projects": []}, lambda *_: dict(base, matches=[]),
+                        lambda *_: dict(base, rejected_match_ids=["R1"]))
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(result["matches"][0]["evidence"], "Linux")
+
 
 class SourceTests(unittest.TestCase):
+    def test_comeet_uses_public_structured_job_and_confirms_id(self):
+        url = "https://www.comeet.com/jobs/violet/A1.002/software-intern/BA.012"
+        posting = {"uid": "BA.012", "is_internal": False, "name": "Software Intern", "company_name": "Violet Labs",
+                   "location": {"name": "Haifa", "country": "IL"},
+                   "custom_fields": {"details": [{"name": "Requirements", "value": "<ul><li>Python</li></ul>"}]}}
+        page = BeautifulSoup(f"<script>\nPOSITION_DATA = {json.dumps(posting)};</script>", "html.parser")
+        result = comeet_posting(page, url, "catalog")
+        self.assertEqual(result["description"], "Requirements\nPython")
+        self.assertEqual(result["location"], "Haifa, Israel")
+        with self.assertRaises(ValueError):
+            comeet_posting(page, url.replace("BA.012", "CA.014"), "catalog")
+
+    def test_greenhouse_decodes_requirements_from_public_detail(self):
+        url = "https://job-boards.greenhouse.io/violet/jobs/123"
+        job = record("catalog", "Software Intern", "Violet Labs", url, "", listing_url=url)
+        response = {"id": 123, "title": "Software Intern", "company_name": "Violet Labs", "absolute_url": url,
+                    "location": {"name": "Haifa"}, "content": "&lt;h3&gt;Requirements&lt;/h3&gt;&lt;p&gt;Python&lt;/p&gt;"}
+        with patch("hunt_sources.Web.json", return_value=response) as get:
+            from hunt_sources import Web
+            result = greenhouse_posting(Web(), job)
+        get.assert_called_once_with("https://boards-api.greenhouse.io/v1/boards/violet/jobs/123")
+        self.assertEqual(result["description"], "Requirements\nPython")
+
     def test_preserve_inline_html(self):
         self.assertEqual(description("<h3>Requirements</h3><ul><li>1+ <b>years</b> of experience</li></ul>"),
                          "Requirements\n1+ years of experience")
@@ -166,6 +201,16 @@ class PersistenceTests(unittest.TestCase):
         self.addCleanup(self.patch.stop)
         self.job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
                           "Requirements\nPython", "Israel", direct=True)
+
+    def test_repeated_verification_failures_are_parked_until_posting_changes(self):
+        with database() as db:
+            job_id = upsert_job(db, self.job, now())
+            for _ in range(3):
+                row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                defer_verification(db, row, ValueError("Page has no unique posting title"), "version")
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "unverified")
+            upsert_job(db, dict(self.job, description="Requirements\nLinux"), "2026-11-22T15:00:00+00:00")
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "new")
 
     def test_authoritative_snapshot_keeps_assessment_and_adds_aliases(self):
         mirror = dict(self.job, source="goozali", direct=False, listing_url="https://jobs.goozali.com/jobs/1",

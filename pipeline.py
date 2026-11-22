@@ -17,7 +17,7 @@ from engine import MODEL, ollama_json
 from extract import CVError, public_url
 from onboarding import validate_private
 
-from hunt_sources import PostingClosed, Web, fetch_sources, firecrawl_hits, structured, workday_posting
+from hunt_sources import PostingClosed, Web, fetch_sources, firecrawl_hits, greenhouse_posting, structured, workday_posting
 from hunt_mail import credentials, deliver, digest, linkedin_alerts, pdf_bytes
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_text, import_history, is_suppressed, job_keys,
@@ -25,7 +25,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-19.7"
+RATE_VERSION = "2026-11-22.1"
 
 
 def utc_after(**kwargs):
@@ -156,9 +156,15 @@ def verify(web, job):
         return job
     url = job["listing_url"] or job["url"]
     fresh = None
-    if (urlsplit(job["url"]).hostname or "").endswith(".myworkdayjobs.com"):
+    host = urlsplit(job["url"]).hostname or ""
+    adapter = None
+    if host.endswith(".myworkdayjobs.com"):
+        adapter = workday_posting
+    elif host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        adapter = greenhouse_posting
+    if adapter:
         try:
-            fresh = workday_posting(web, job)
+            fresh = adapter(web, job)
         except PostingClosed:
             raise
         except requests.HTTPError as error:
@@ -190,6 +196,22 @@ def note_retry(db, row, detail):
                (attempts, utc_after(minutes=delay), detail, row["id"]))
 
 
+def defer_verification(db, row, error, stamp):
+    # Give stable extraction failures less queue time than newly discovered jobs.
+    if isinstance(error, requests.HTTPError):
+        detail = f"Posting verification: HTTP {error.response.status_code}"
+    elif type(error) is ValueError:
+        detail = f"Posting verification: {str(error)[:150]}"
+    else:
+        detail = f"Posting verification: {type(error).__name__}"
+    if row["attempts"] >= 2:
+        db.execute("""UPDATE jobs SET status='unverified',attempts=attempts+1,retry_after=?,detail=?,stamp=?
+                     WHERE id=?""", (utc_after(hours=24), detail, stamp, row["id"]))
+    else:
+        note_retry(db, row, detail)
+        db.execute("UPDATE jobs SET stamp=? WHERE id=?", (stamp, row["id"]))
+
+
 def candidate_rows(db, status, *, limit, fresh=True):
     query = """SELECT * FROM jobs WHERE status=? AND mail_id IS NULL AND (retry_after IS NULL OR retry_after<=?)
                AND (?=0 OR last_seen>=?) ORDER BY score DESC, first_seen, id LIMIT ?"""
@@ -201,11 +223,15 @@ def refresh_policy(stamp):
         db.execute("""UPDATE jobs SET status='new',assessment=NULL,cv_id=NULL,cv_file=NULL,pdf_sha=NULL,
                      score=0,retry_after=NULL,attempts=0 WHERE stamp!=? AND mail_id IS NULL
                      AND status IN ('hold','reject','qualified','ready','cv')""", (stamp,))
+        db.execute("""UPDATE jobs SET status='new',attempts=0,retry_after=NULL,detail=NULL,stamp=?
+                     WHERE mail_id IS NULL AND status IN ('new','unverified') AND attempts>0
+                     AND coalesce(stamp,'')!=?""", (stamp, stamp))
 
 
 def assess_queue(cfg, blocked, profile, catalog, stamp, web):
     with database() as db:
         rows = candidate_rows(db, "new", limit=2000)
+        delayed = candidate_rows(db, "unverified", limit=cfg["max_assess_per_tick"])
     known = " ".join(profile["skills"])
     known_tools, known_concepts = tools(known), concepts(known)
 
@@ -218,38 +244,50 @@ def assess_queue(cfg, blocked, profile, catalog, stamp, web):
         value = 23 * entry_title(job["title"]) + 4 * source_priority(job) - 2 * position + min(technical, 20)
         return -value, row["first_seen"], row["id"]
 
-    rows.sort(key=priority)
-    examined = 0
-    for row in rows:
+    counts = Counter(attempted=0, assessed=0, verification_deferred=0, assessment_errors=0)
+    for row in sorted(rows, key=priority) + delayed:
         job = json.loads(row["payload"])
         with database() as db:
             if is_suppressed(db, job):
                 db.execute("UPDATE jobs SET status='duplicate' WHERE id=?", (row["id"],))
                 continue
+        counts["attempted"] += 1
         try:
             job = verify(web, job)
-            reason = initial_gate(job, cfg, blocked)
-            if reason:
-                value = {"decision": "reject", "why": reason, "score": 0}
-            else:
-                value = assess(job, cfg, profile, catalog, ollama_json,
-                               lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC))
-            status = "qualified" if value["decision"] == "pass" else value["decision"]
-            with database() as db:
-                # Keep the source snapshot version. The reviewed snapshot is checked again before delivery.
-                db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?
-                             WHERE id=?""",
-                           (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], row["id"]))
         except PostingClosed:
             with database() as db:
                 db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
         except (CVError, KeyError, TypeError, OSError, requests.RequestException, ValueError) as exc:
             with database() as db:
-                note_retry(db, row, f"Assessment: {type(exc).__name__}")
-        examined += 1
-        if examined >= cfg["max_assess_per_tick"]:
+                defer_verification(db, row, exc, stamp)
+            counts["verification_deferred"] += 1
+        else:
+            try:
+                evaluate_job(row, job, cfg, blocked, profile, catalog, stamp)
+                counts["assessed"] += 1
+            except (CVError, KeyError, TypeError, OSError, requests.RequestException, ValueError) as exc:
+                with database() as db:
+                    note_retry(db, row, f"Assessment: {type(exc).__name__}")
+                    db.execute("UPDATE jobs SET stamp=? WHERE id=?", (stamp, row["id"]))
+                counts["assessment_errors"] += 1
+        if counts["attempted"] >= cfg["max_assess_per_tick"]:
             break
-    return examined
+    return dict(counts)
+
+
+def evaluate_job(row, job, cfg, blocked, profile, catalog, stamp):
+    reason = initial_gate(job, cfg, blocked)
+    if reason:
+        value = {"decision": "reject", "why": reason, "score": 0}
+    else:
+        value = assess(job, cfg, profile, catalog, ollama_json,
+                       lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC))
+    status = "qualified" if value["decision"] == "pass" else value["decision"]
+    with database() as db:
+        # Keep the source snapshot version. The reviewed snapshot is checked again before delivery.
+        db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?
+                     WHERE id=?""",
+                   (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], row["id"]))
 
 
 def cv_status(cfg):
@@ -413,7 +451,7 @@ def advance():
     sent = send_ready(cfg, blocked, web)
     assessed = assess_queue(cfg, blocked, profile, catalog, stamp, web)
     queued = queue_cvs(cfg, blocked)
-    return {"assessed": assessed, "cv_queued": queued, "cv_ready": ready, "email": sent}
+    return {**assessed, "cv_queued": queued, "cv_ready": ready, "email": sent}
 
 
 def doctor():
