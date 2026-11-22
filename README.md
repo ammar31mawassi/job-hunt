@@ -1,6 +1,6 @@
 # Job Hunt
 
-An hourly, local search for Israeli software internships, student positions and junior roles. Job Hunt checks public listings and employer feeds, reviews eligibility against your verified candidate facts, and asks Evidence CV to prepare a tailored PDF for each match. Its Gmail digest includes the job link, fit score, supporting evidence and an attached PDF.
+An hourly, local search for Israeli software internships, student positions and junior roles. Job Hunt checks public listings and employer feeds, reviews eligibility against your verified candidate facts, and asks Evidence CV to prepare a tailored PDF for each match. Each match email includes the posting's experience and GPA criteria, numbered requirements with evidence ratings, the final fit score, the job link and an attached PDF.
 
 ## Start on Windows
 

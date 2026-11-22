@@ -10,6 +10,7 @@ from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
 from hunt_sources import PostingClosed, canonical, comeet_posting, description, greenhouse_posting, record, workday_posting
+from job_report import job_report
 from pipeline import defer_verification, send_ready
 from screening import assess, completed_degree_blocker, initial_gate, model_items, qualifications, required_tenure
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
@@ -192,6 +193,44 @@ class SourceTests(unittest.TestCase):
             workday_posting(web, job)
 
 
+class JobReportTests(unittest.TestCase):
+    def test_published_facts_and_requirement_strength(self):
+        job = {"description": ("Minimum qualifications\n0–2 years of experience.\n"
+                               "At least two years remaining until graduation.\n"
+                               "Knowledge of Python.\nExperience with Java and SQL.\n"
+                               "Git\nPreferred qualifications\nGPA of at least 85.")}
+        assessment = {"matches": [{"requirement": "Knowledge of Python.", "evidence": "Verified Python skill"},
+                                  {"requirement": "Experience with Java and SQL.", "evidence": "Implemented Java tools."}]}
+        result = job_report(job, assessment)
+        self.assertEqual(result["experience"], ["Required · 0–2 years of experience."])
+        self.assertEqual(result["gpa"], ["Preferred · GPA of at least 85."])
+        ratings = {item[0]: item[2] for item in result["requirements"]}
+        self.assertEqual(ratings["Knowledge of Python."], "Strong")
+        self.assertEqual(ratings["Experience with Java and SQL."], "Weak")
+        self.assertEqual(ratings["Git"], "No verified evidence")
+
+    def test_unquantified_experience_and_missing_gpa(self):
+        job = {"description": "Requirements\nPrior professional experience in web development.\nSubmit a transcript."}
+        result = job_report(job, {})
+        self.assertEqual(result["experience"], ["Not stated", "Required · Prior professional experience in web development."])
+        self.assertEqual(result["gpa"], ["Not stated"])
+
+    def test_hebrew_experience_and_gpa(self):
+        job = {"description": "דרישות\nללא ניסיון קודם\nממוצע ציונים 85 ומעלה"}
+        result = job_report(job, {})
+        self.assertEqual(result["experience"], ["Required · ללא ניסיון קודם"])
+        self.assertEqual(result["gpa"], ["Required · ממוצע ציונים 85 ומעלה"])
+
+    def test_approved_profile_shows_partial_evidence(self):
+        job = {"description": ("Qualifications\nB.Sc. student in Computer Science with two semesters remaining.\n"
+                               "Expert knowledge of Linux and kernel development.")}
+        profile = {"skills": ["Linux"], "education": [{"detail": "B.Sc. in Computer Science - In progress"}]}
+        result = job_report(job, {}, profile)
+        self.assertEqual([row[2:] for row in result["requirements"]],
+                         [("Weak", "B.Sc. in Computer Science - In progress"),
+                          ("Weak", "Related verified skills · Linux")])
+
+
 class PersistenceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -243,11 +282,19 @@ class PersistenceTests(unittest.TestCase):
         file.write_bytes(content)
         row = {"cv_file": file.name, "pdf_sha": hashlib.sha256(content).hexdigest()}
         raw = pdf_bytes(row, file.parent)
-        score = {"score": 75, "matches": [{"requirement": "<b>role</b>", "evidence": "Python"}], "gaps": []}
-        msg = digest([(row, self.job, score, raw)],
+        job = dict(self.job, description="Requirements\nHandle <b> tags safely.\nKnowledge of Python.\nGPA 85 or above")
+        score = {"score": 75, "matches": [{"requirement": "Knowledge of Python.", "evidence": "Python"}], "gaps": []}
+        msg = digest([(row, job, score, raw)],
                      {"sender": "sender@example.com", "recipient": "recipient@example.com"}, "sample")
         self.assertEqual(next(msg.iter_attachments()).get_payload(decode=True), content)
-        self.assertIn("&lt;b&gt;role", msg.get_body(("html",)).get_content())
+        rich = msg.get_body(("html",)).get_content()
+        plain = msg.get_body(("plain",)).get_content()
+        self.assertIn("Handle &lt;b&gt; tags safely.", rich)
+        self.assertIn("<ol ", rich)
+        self.assertIn("Years of experience\nNot stated", plain)
+        self.assertIn("Strong — Python", plain)
+        self.assertIn("GPA\nRequired · GPA 85 or above", plain)
+        self.assertIn("Final score for job\n75/100", plain)
         with self.assertRaises(ValueError):
             pdf_bytes(dict(row, pdf_sha="incorrect"), file.parent)
 

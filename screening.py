@@ -93,7 +93,7 @@ def parse_date(value):
         return None
 
 
-def qualifications(text):
+def qualifications(text, *, minimum_length=10, mandatory_pattern=MANDATORY):
     result = []
     section = "unspecified"
     for line in text.splitlines():
@@ -120,11 +120,11 @@ def qualifications(text):
                     part = remainder.strip()
             category = section
             if re.search(r"\bnot (?:a )?(?:must|required|mandatory)\b|לא חובה", part, re.I) or (
-                    OPTIONAL.search(part) and not MANDATORY.search(part)):
+                    OPTIONAL.search(part) and not mandatory_pattern.search(part)):
                 category = "preferred"
-            elif MANDATORY.search(part):
+            elif mandatory_pattern.search(part):
                 category = "required"
-            if len(part) >= 10:
+            if len(part) >= minimum_length:
                 result.append({"id": f"R{len(result)+1}", "type": category, "text": part})
     return result
 

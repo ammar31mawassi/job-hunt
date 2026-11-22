@@ -397,7 +397,7 @@ def eligible_for_delivery(db, row, cfg, blocked, web, seen):
     return row, job, audited["result"], raw
 
 
-def send_ready(cfg, blocked, web):
+def send_ready(cfg, blocked, web, *, profile=None):
     if not cfg["send_email"]:
         return "preview only"
     picks = []
@@ -414,7 +414,7 @@ def send_ready(cfg, blocked, web):
         if not picks:
             return "no verified new matches"
         delivery_id = uuid.uuid4().hex
-        message = digest(picks, cfg["mail"], delivery_id)
+        message = digest(picks, cfg["mail"], delivery_id, profile=profile)
         # An interrupted send is visible and cannot be automatically replayed.
         (STATE / f"delivery-{delivery_id}.eml").write_bytes(message.as_bytes())
         db.execute("INSERT INTO deliveries(id, created, status) VALUES (?,?,?)", (delivery_id, now(), "sending"))
@@ -448,7 +448,7 @@ def advance():
     refresh_policy(stamp)
     web = Web()
     ready = cv_status(cfg)
-    sent = send_ready(cfg, blocked, web)
+    sent = send_ready(cfg, blocked, web, profile=profile)
     assessed = assess_queue(cfg, blocked, profile, catalog, stamp, web)
     queued = queue_cvs(cfg, blocked)
     return {**assessed, "cv_queued": queued, "cv_ready": ready, "email": sent}

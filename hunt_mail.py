@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_sources import canonical
+from job_report import job_report
 from screening import relevant_title, senior_title
 
 
@@ -83,38 +84,55 @@ def pdf_bytes(row, cv_output):
     return raw
 
 
-def digest(picks, mail, delivery_id):
+def digest(picks, mail, delivery_id, *, profile=None):
     msg = EmailMessage()
     msg["From"], msg["To"] = mail["sender"], mail["recipient"]
     msg["Subject"] = f"Job Hunt · {len(picks)} new {'match' if len(picks) == 1 else 'matches'} with CVs"
     msg["Message-ID"] = f"<{delivery_id}@job-hunt.local>"
     msg["Date"] = email.utils.formatdate(localtime=True)
-    text = ["New jobs with CVs", "", "Fit describes how closely the posting matches your verified evidence."]
+    text = ["New jobs with CVs", "", "Requirement ratings use your verified evidence."]
     cards = []
     esc = html.escape
+    colors = {"Strong": "#166534", "Weak": "#92400e", "No verified evidence": "#475569"}
     for index, (row, job, assessment, raw) in enumerate(picks, 1):
         title = f"{job['title']} · {job['company']}"
         posted = job["posted"][:10] if job["posted"] else "Date unavailable"
         filename = f"{index:02d}-{row['cv_file']}"
-        strengths = assessment["matches"][:3]
-        gaps = assessment["gaps"][:3]
-        text += ["", f"{title} · {assessment['score']}/100", f"{job['location']} · {posted}", job["url"],
-                 *[f"• {m['requirement']} → {m['evidence']}" for m in strengths],
-                 *[f"Verify: {gap}" for gap in gaps], f"Attached CV: {filename}"]
-        points = "".join(f"<li>{esc(m['requirement'])}<br><span style='color:#475569'>{esc(m['evidence'])}</span></li>"
-                         for m in strengths)
-        points += "".join(f"<li><strong>Verify</strong> {esc(gap)}</li>" for gap in gaps)
+        report = job_report(job, assessment, profile)
+        text += ["", title, f"{job['location']} · {posted}", job["url"], "",
+                 "Years of experience", *report["experience"], "", "Requirements"]
+        points = []
+        for number, (requirement, category, rating, proof) in enumerate(report["requirements"], 1):
+            label = f"{category} · " if category else ""
+            text += [f"{number}. {label}{requirement}", f"   {rating}" + (f" — {proof}" if proof else "")]
+            support = f" <span style='color:#475569'>· {esc(proof)}</span>" if proof else ""
+            points.append(f"""<li style="margin-bottom:10px">{esc(label + requirement)}<br>
+              <strong style="color:{colors[rating]}">{esc(rating)}</strong>{support}</li>""")
+        if not points:
+            text.append("Not stated")
+        text += ["", "GPA", *report["gpa"], "", "Final score for job", f"{assessment['score']}/100",
+                 f"Attached CV · {filename}"]
+        experience = "<br>".join(esc(line) for line in report["experience"])
+        gpa_label = "<br>".join(esc(line) for line in report["gpa"])
+        requirements = (f"<ol style='padding-left:24px;line-height:1.5'>{''.join(points)}</ol>"
+                        if points else "<p>Not stated</p>")
         cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin:0 0 16px">
-          <p style="margin:0;color:#155e75;font-weight:700">{assessment['score']}/100 fit</p>
           <h2 style="margin:6px 0;font-size:20px">{esc(title)}</h2>
           <p style="margin:6px 0;color:#475569">{esc(job['location'])} · {esc(posted)}</p>
-          <ul style="padding-left:24px;line-height:1.5">{points}</ul>
+          <h3 style="margin:18px 0 4px;font-size:15px">Years of experience</h3>
+          <p style="margin-top:0;line-height:1.5">{experience}</p>
+          <h3 style="margin:18px 0 4px;font-size:15px">Requirements</h3>
+          {requirements}
+          <h3 style="margin:18px 0 4px;font-size:15px">GPA</h3>
+          <p style="margin-top:0;line-height:1.5">{gpa_label}</p>
+          <p style="background:#ecfeff;color:#155e75;border-radius:8px;padding:10px 12px">
+            <strong>Final score for job · {assessment['score']}/100</strong></p>
           <p><a style="color:#075985;font-weight:700" href="{esc(job['url'], quote=True)}">Open job posting</a></p>
           <p style="margin-bottom:0;font-size:13px;color:#475569">Attached CV · {esc(filename)}</p></section>""")
     msg.set_content("\n".join(text))
     msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
       <main style="max-width:680px;margin:auto;padding:18px"><h1 style="font-size:28px">New jobs with CVs</h1>
-      <p style="color:#475569">Fit describes how closely the posting matches your verified evidence.</p>
+      <p style="color:#475569">Requirement ratings use your verified evidence.</p>
       {''.join(cards)}</main></body></html>""", subtype="html")
     for index, (row, _, _, raw) in enumerate(picks, 1):
         msg.add_attachment(raw, maintype="application", subtype="pdf", filename=f"{index:02d}-{row['cv_file']}")
