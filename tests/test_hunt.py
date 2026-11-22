@@ -12,7 +12,7 @@ from hunt_mail import digest, linkedin_links, pdf_bytes
 from hunt_sources import PostingClosed, canonical, comeet_posting, description, greenhouse_posting, record, workday_posting
 from job_report import job_report
 from pipeline import defer_verification, send_ready
-from screening import assess, completed_degree_blocker, initial_gate, model_items, qualifications, required_tenure
+from screening import assess, completed_degree_blocker, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
@@ -118,6 +118,55 @@ class ScreeningTests(unittest.TestCase):
                         lambda *_: dict(base, rejected_match_ids=["R1"]))
         self.assertEqual(result["decision"], "pass")
         self.assertEqual(result["matches"][0]["evidence"], "Linux")
+
+    def test_semester_selection_keeps_the_minimum_acceptable_plan(self):
+        cfg = {"graduation_by_semesters": {"2": "2034-09", "3": "2035-01"}}
+        profile = {"education": [{"detail": "B.Sc. in Computer Science - In progress"}]}
+        for wording, expected in (("2–3 semesters remaining", (2, "2034-09")),
+                                  ("at least 3 semesters remaining", (3, "2035-01")),
+                                  ("at least 1.5 years remaining", (3, "2035-01")),
+                                  ("לפחות שלושה סמסטרים לסיום התואר", (3, "2035-01")),
+                                  ("at least 4 semesters remaining", None)):
+            with self.subTest(wording=wording):
+                job = {"title": "Software Engineering Intern", "description": "Qualifications\n" + wording}
+                gap, _, _, plan = education_review(job, cfg, profile)
+                self.assertEqual(plan, expected)
+                self.assertEqual(bool(gap), expected is None)
+
+    def test_remote_from_israel_and_foreign_restrictions(self):
+        cfg = {"allow_worldwide_remote": True, "allow_unspecified_remote": True}
+        job = {"location": "Remote", "url": "https://example.org/co/tel-aviv/jobs/1"}
+        self.assertEqual(work_location(job, cfg), "israel")
+        self.assertEqual(work_location(dict(job, url="https://example.org/jobs/1"), cfg), "remote_unconfirmed")
+        self.assertEqual(work_location(dict(job, location="Remote worldwide"), cfg), "worldwide")
+        self.assertIsNone(work_location(dict(job, location="Remote, United States"), cfg))
+        self.assertIsNone(work_location(dict(job, description="Applicants must be based in the UK."), cfg))
+
+    def test_company_history_is_not_candidate_tenure(self):
+        text = "Violet Labs builds on more than 25 years of experience developing platforms.\nQualifications\nPython"
+        self.assertIsNone(required_tenure(qualifications(text)))
+        self.assertIn("1+ years", required_tenure(qualifications(text + "\n1+ years of professional experience")))
+
+    def test_degree_flexibility_requires_other_evidence_without_claiming_graduation(self):
+        cfg = {"graduation_by_semesters": {"2": "2034-09", "3": "2035-01"}, "consider_completed_bachelors": True,
+               "allow_worldwide_remote": False, "preferred_tracks": ["General software and systems engineering"],
+               "minimum_fit": 50}
+        profile = {"skills": ["Python"], "education": [{"title": "Fictional University",
+                   "detail": "B.Sc. in Computer Science - In progress", "dates": "2030--Expected Sep 2034"}]}
+        job = record("source", "Junior Software Engineer", "Violet Labs", "https://example.org/jobs/1",
+                     "Requirements\nB.Sc. in Computer Science.\nKnowledge of Python.", "Haifa")
+        review = {"level": "entry", "blocker_ids": ["R1"], "uncertain_ids": []}
+        result = assess(job, cfg, profile, {"projects": []}, lambda *_: dict(review, matches=[]),
+                        lambda *_: dict(review, rejected_match_ids=[]))
+        self.assertEqual(result["decision"], "pass")
+        self.assertIn("still in progress", result["eligibility_notes"][0])
+        self.assertEqual(result["expected_graduation"], "2034-09")
+        extra = dict(job, description=job["description"] + "\nKnowledge of Kubernetes.")
+        result = assess(extra, cfg, profile, {"projects": []}, lambda *_: dict(review, matches=[]),
+                        lambda *_: dict(review, rejected_match_ids=[]))
+        self.assertEqual(result["decision"], "hold")
+        degree = dict(job, description=job["description"] + "\n2+ years of professional software experience.")
+        self.assertFalse(education_review(degree, cfg, profile)[2])
 
 
 class SourceTests(unittest.TestCase):

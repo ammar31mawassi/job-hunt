@@ -25,7 +25,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-22.1"
+RATE_VERSION = "2026-11-22.3"
 
 
 def utc_after(**kwargs):
@@ -39,9 +39,15 @@ def settings():
                          ("max_pdfs_per_tick", 1, 8), ("mail_batch_size", 1, 5)):
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
-    for name in ("send_email", "linkedin_alerts", "allow_worldwide_remote"):
+    for name in ("send_email", "linkedin_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
+                 "consider_completed_bachelors"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
+    plan = cfg["graduation_by_semesters"]
+    if not isinstance(plan, dict) or any(not re.fullmatch(r"[1-9]|1[0-2]", count)
+            or not isinstance(month, str) or not re.fullmatch(r"20[0-9]{2}-(?:0[1-9]|1[0-2])", month)
+            for count, month in plan.items()):
+        raise ValueError("graduation_by_semesters must map semester counts to approved YYYY-MM dates")
     blocked = json.loads((CV_ROOT / "private/employer-blacklist.json").read_text(encoding="utf-8-sig"))
     values = list(cfg["blocked_companies"])
     for company in blocked["companies"]:
@@ -221,8 +227,11 @@ def candidate_rows(db, status, *, limit, fresh=True):
 def refresh_policy(stamp):
     with database() as db:
         db.execute("""UPDATE jobs SET status='new',assessment=NULL,cv_id=NULL,cv_file=NULL,pdf_sha=NULL,
-                     score=0,retry_after=NULL,attempts=0 WHERE stamp!=? AND mail_id IS NULL
-                     AND status IN ('hold','reject','qualified','ready','cv')""", (stamp,))
+                     score=0,retry_after=NULL,attempts=0,stamp=?,
+                     recheck=CASE WHEN status IN ('reject','filtered') THEN 1 ELSE recheck END
+                     WHERE coalesce(stamp,'')!=? AND mail_id IS NULL
+                     AND (status IN ('hold','reject','qualified','ready','cv')
+                          OR (status='filtered' AND detail='Israel work location is unconfirmed'))""", (stamp, stamp))
         db.execute("""UPDATE jobs SET status='new',attempts=0,retry_after=NULL,detail=NULL,stamp=?
                      WHERE mail_id IS NULL AND status IN ('new','unverified') AND attempts>0
                      AND coalesce(stamp,'')!=?""", (stamp, stamp))
@@ -242,7 +251,7 @@ def assess_queue(cfg, blocked, profile, catalog, stamp, web):
         technical = 3 * len(tools(job["description"]).intersection(known_tools))
         technical += len(concepts(job["description"]).intersection(known_concepts))
         value = 23 * entry_title(job["title"]) + 4 * source_priority(job) - 2 * position + min(technical, 20)
-        return -value, row["first_seen"], row["id"]
+        return -row["recheck"], -value, row["first_seen"], row["id"]
 
     counts = Counter(attempted=0, assessed=0, verification_deferred=0, assessment_errors=0)
     for row in sorted(rows, key=priority) + delayed:
@@ -285,7 +294,7 @@ def evaluate_job(row, job, cfg, blocked, profile, catalog, stamp):
     status = "qualified" if value["decision"] == "pass" else value["decision"]
     with database() as db:
         # Keep the source snapshot version. The reviewed snapshot is checked again before delivery.
-        db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?
+        db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?,recheck=0
                      WHERE id=?""",
                    (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], row["id"]))
 
@@ -311,12 +320,18 @@ def cv_status(cfg):
                     raise ValueError("Evidence CV returned an invalid completed result")
                 audit = json.loads((CV_ROOT / "output" / Path(name).with_suffix(".audit.json")).read_text(encoding="utf-8"))
                 pdf_sha = audit["pdf_sha256"]
-                reviewed = json.loads(row["assessment"])["job"]
+                assessment = json.loads(row["assessment"])
+                reviewed = assessment["job"]
                 identity = audit["analysis"]
                 if audit["job_url"] != reviewed["url"] or role_key(identity) != role_key(reviewed):
                     db.execute("UPDATE jobs SET status='qualified',cv_id=NULL WHERE id=?", (row["id"],))
                     note_retry(db, row, "Evidence CV: posting identity differs from the reviewed role")
                     continue
+                if requested := assessment["result"].get("expected_graduation"):
+                    if audit.get("expected_graduation") != requested:
+                        db.execute("UPDATE jobs SET status='qualified',cv_id=NULL WHERE id=?", (row["id"],))
+                        note_retry(db, row, "Evidence CV: graduation date differs from the reviewed plan")
+                        continue
                 pdf_bytes({"cv_file": name, "pdf_sha": pdf_sha}, CV_ROOT / "output")
                 db.execute("""UPDATE jobs SET status='ready',cv_file=?,pdf_sha=?,attempts=0,retry_after=NULL,detail=NULL
                              WHERE id=?""", (name, pdf_sha, row["id"]))
@@ -336,7 +351,8 @@ def queue_cvs(cfg, blocked):
         rows = candidate_rows(db, "qualified", limit=limit)
     count = 0
     for row in rows:
-        job = json.loads(row["assessment"])["job"]
+        assessment = json.loads(row["assessment"])
+        job = assessment["job"]
         with database() as db:
             if is_suppressed(db, job) or initial_gate(job, cfg, blocked):
                 db.execute("UPDATE jobs SET status='filtered' WHERE id=?", (row["id"],))
@@ -345,6 +361,8 @@ def queue_cvs(cfg, blocked):
             if len(job["description"]) < 350:
                 raise ValueError("Description too short for Evidence CV")
             submission = {"url": job["url"]}
+            if month := assessment["result"].get("expected_graduation"):
+                submission["expected_graduation"] = month
             if not (row["attempts"] % 2 and re.search(r"title|company|posting identity|quote", row["detail"] or "", re.I)):
                 submission["description"] = (f"Job title: {job['title']}\nEmployer: {job['company']}\n"
                                              f"Location: {job['location']}\nJob description\n{job['description']}")
@@ -444,7 +462,9 @@ def advance():
     cfg, blocked = settings()
     profile, catalog = validate_private(CV_ROOT / "private", require_seal=True)
     stamp = hash_text(RATE_VERSION + MODEL + CRITIC + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
-                      + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked]))
+                      + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked, cfg["graduation_by_semesters"],
+                                   cfg["consider_completed_bachelors"], cfg["allow_worldwide_remote"],
+                                   cfg["allow_unspecified_remote"]]))
     refresh_policy(stamp)
     web = Web()
     ready = cv_status(cfg)
@@ -456,7 +476,10 @@ def advance():
 
 def doctor():
     cfg, blocked = settings()
-    validate_private(CV_ROOT / "private", require_seal=True)
+    profile, _ = validate_private(CV_ROOT / "private", require_seal=True)
+    approved_months = {month for entry in profile["education"] for month in entry.get("expected_graduation_options", [])}
+    if set(cfg["graduation_by_semesters"].values()) - approved_months:
+        raise ValueError("Each configured graduation month must be approved in Evidence CV")
     worker = requests.get(f"{CV_URL}/health", timeout=8)
     worker.raise_for_status()
     if worker.json().get("cloud_models") is not False:

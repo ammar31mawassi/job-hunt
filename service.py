@@ -100,7 +100,8 @@ def status():
             verdict = json.loads(row["assessment"])["result"] if row["assessment"] else {}
             jobs.append({k: row[k] for k in ("id", "score", "status", "cv_file", "detail", "retry_after", "last_seen")}
                         | {k: job[k] for k in ("title", "company", "url", "location", "posted", "source")}
-                        | {k: verdict[k] for k in ("matches", "gaps", "tracks") if k in verdict})
+                        | {k: verdict[k] for k in ("matches", "gaps", "tracks", "expected_graduation",
+                                                   "eligibility_notes") if k in verdict})
         return {"busy": any(not r["finished"] for r in runs.values()), "email_enabled": cfg["send_email"],
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,

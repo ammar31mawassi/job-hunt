@@ -67,6 +67,8 @@ def database():
         with db:
             if "company" not in {column[1] for column in db.execute("PRAGMA table_info(leads)")}:
                 db.execute("ALTER TABLE leads ADD COLUMN company TEXT")
+            if "recheck" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN recheck INTEGER NOT NULL DEFAULT 0")
             yield db
     finally:
         db.close()

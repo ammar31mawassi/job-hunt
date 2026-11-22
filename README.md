@@ -35,6 +35,8 @@ job-hunt -Stop                        # Stop the Job Hunt services
 
 CV files remain in Evidence CV's local `output/`. Applications stay under your control. Failed PDF generation stays in the local queue with a retry time.
 
+The private `graduation_by_semesters` setting maps confirmed semester counts to expected graduation months in `YYYY-MM` form. Approve those months in the in-progress education entry's `expected_graduation_options` in Evidence CV, then reseal the local profile. Build the Evidence CV worker with support for the optional `expected_graduation` request before using this setting. The digest flags completed-bachelor's postings considered under `consider_completed_bachelors` and eligible remote listings whose country the employer should confirm.
+
 ## How jobs reach the inbox
 
 ```mermaid

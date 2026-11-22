@@ -8,6 +8,7 @@ import json
 import smtplib
 import ssl
 from contextlib import suppress
+from datetime import date
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
@@ -110,10 +111,14 @@ def digest(picks, mail, delivery_id, *, profile=None):
               <strong style="color:{colors[rating]}">{esc(rating)}</strong>{support}</li>""")
         if not points:
             text.append("Not stated")
-        text += ["", "GPA", *report["gpa"], "", "Final score for job", f"{assessment['score']}/100",
+        notes = list(assessment.get("eligibility_notes", []))
+        if month := assessment.get("expected_graduation"):
+            notes.insert(0, f"CV graduation plan · Expected {date.fromisoformat(month + '-01'):%B %Y}")
+        text += ["", "GPA", *report["gpa"], *notes, "", "Final score for job", f"{assessment['score']}/100",
                  f"Attached CV · {filename}"]
         experience = "<br>".join(esc(line) for line in report["experience"])
         gpa_label = "<br>".join(esc(line) for line in report["gpa"])
+        eligibility = "".join(f"<p style='color:#475569'>{esc(note)}</p>" for note in notes)
         requirements = (f"<ol style='padding-left:24px;line-height:1.5'>{''.join(points)}</ol>"
                         if points else "<p>Not stated</p>")
         cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin:0 0 16px">
@@ -125,6 +130,7 @@ def digest(picks, mail, delivery_id, *, profile=None):
           {requirements}
           <h3 style="margin:18px 0 4px;font-size:15px">GPA</h3>
           <p style="margin-top:0;line-height:1.5">{gpa_label}</p>
+          {eligibility}
           <p style="background:#ecfeff;color:#155e75;border-radius:8px;padding:10px 12px">
             <strong>Final score for job · {assessment['score']}/100</strong></p>
           <p><a style="color:#075985;font-weight:700" href="{esc(job['url'], quote=True)}">Open job posting</a></p>

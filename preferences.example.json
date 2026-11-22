@@ -5,6 +5,9 @@
   "max_pdfs_per_tick": 3,
   "mail_batch_size": 5,
   "allow_worldwide_remote": false,
+  "allow_unspecified_remote": false,
+  "consider_completed_bachelors": false,
+  "graduation_by_semesters": {},
   "send_email": false,
   "linkedin_alerts": false,
   "preferred_tracks": [
