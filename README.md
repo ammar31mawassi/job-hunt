@@ -23,9 +23,10 @@ The launcher creates ignored `private/preferences.json` in preview mode. Edit it
 job-hunt -Doctor                      # Check model, approved evidence and mail setup
 job-hunt -Scan                        # Queue a search now
 job-hunt -Process                     # Advance the queue now
-(job-hunt -Status).jobs               # Read decisions, fit, reasons and CV filenames
-(job-hunt -Status).sources            # Read source counts, failures and cooldowns
-(job-hunt -Status).deliveries         # Read Gmail acceptance or uncertain sends
+job-hunt -Status                      # Read a short summary of scans, the queue and email
+(job-hunt -StatusRaw).jobs            # Read detailed decisions, fit, reasons and CV filenames
+(job-hunt -StatusRaw).sources         # Read source counts, failures and cooldowns
+(job-hunt -StatusRaw).deliveries      # Read Gmail acceptance or uncertain sends
 job-hunt -BlockCompany 'Example Co'   # Add an employer alias privately
 job-hunt -Dismiss 42                  # Suppress this posting and its role fingerprint
 job-hunt -EnableEmail                 # Enable delivery to the configured recipient

@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 
-from pipeline import advance, doctor, scan, settings
+from pipeline import advance, doctor, recent_job_cutoff, scan, settings
 from storage import database, job_keys, json_text, now, role_key, suppress
 
 LOG = logging.getLogger("job-hunt")
@@ -102,9 +102,21 @@ def status():
                         | {k: job[k] for k in ("title", "company", "url", "location", "posted", "source")}
                         | {k: verdict[k] for k in ("matches", "gaps", "tracks", "expected_graduation",
                                                    "eligibility_notes") if k in verdict})
+        cutoff = recent_job_cutoff()
+        queue_counts = dict(db.execute("""SELECT status, count(*) FROM jobs
+                                         WHERE status IN ('new','hold','unverified','qualified','cv','ready')
+                                         AND (status='cv' OR last_seen>=?) GROUP BY status""", (cutoff,)))
+        active_matches = [dict(row) for row in db.execute("""
+            SELECT json_extract(payload,'$.company') AS company, json_extract(payload,'$.title') AS title,
+                   score, status
+            FROM jobs WHERE status IN ('ready','cv','qualified') AND (status='cv' OR last_seen>=?)
+            ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'cv' THEN 1 ELSE 2 END, score DESC, id
+            LIMIT 3
+        """, (cutoff,))]
         return {"busy": any(not r["finished"] for r in runs.values()), "email_enabled": cfg["send_email"],
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,
+                "queue_counts": queue_counts, "active_matches": active_matches,
                 "deliveries": [dict(r) for r in db.execute("SELECT * FROM deliveries ORDER BY created DESC LIMIT 10")],
                 "linkedin_leads": dict(db.execute("""SELECT CASE WHEN resolved IS NULL THEN 'unresolved' ELSE 'resolved' END,
                                                      count(*) FROM leads GROUP BY 1"""))}

@@ -1,0 +1,91 @@
+function Format-HuntStatusTime($Value) {
+    if (!$Value) { return 'Time unavailable' }
+    $zone = [TimeZoneInfo]::FindSystemTimeZoneById('Israel Standard Time')
+    $date = if ($Value -is [datetime] -or $Value -is [datetimeoffset]) {
+        [datetimeoffset]$Value
+    } else {
+        [datetimeoffset]::Parse($Value, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    [TimeZoneInfo]::ConvertTime($date, $zone).ToString('d MMM, HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-HuntStatus($Snapshot) {
+    $scan = $Snapshot.runs.scan
+    $review = $Snapshot.runs.process
+    $counts = if ($null -ne $Snapshot.queue_counts) { $Snapshot.queue_counts } else { $Snapshot.counts }
+    $history = $Snapshot.counts
+    $activity = if ($scan -and !$scan.finished) { 'Searching job sites' }
+        elseif ($review -and !$review.finished) { 'Reviewing the queue' }
+        elseif ($Snapshot.busy) { 'Working' }
+        else { 'Waiting for the next run' }
+
+    "Job Hunt   $activity"
+    ''
+
+    $scanText = if (!$scan) { 'No scan yet' }
+        elseif (!$scan.finished) { 'Started ' + (Format-HuntStatusTime $scan.started) }
+        elseif ($scan.result.error -or $null -eq $scan.result.records) {
+            (Format-HuntStatusTime $scan.finished) + ' | Scan failed'
+        } else {
+            $feeds = @($scan.result.sources | Where-Object { $_ -and !$_.error }).Count
+            $feedLabel = if ($feeds -eq 1) { 'feed' } else { 'feeds' }
+            '{0} | {1} listings checked across {2} {3}' -f (Format-HuntStatusTime $scan.finished), $scan.result.records, $feeds, $feedLabel
+        }
+    '{0,-14} {1}' -f 'Latest scan', $scanText
+
+    $sourceIssues = @(
+        $failed = @($scan.result.sources | Where-Object { $_.error }).Count
+        $coolingDown = @($scan.result.cooldown | Where-Object { $_ }).Count
+        if ($failed) { "$failed unavailable" }
+        if ($coolingDown) { "$coolingDown cooling down" }
+    )
+    if ($sourceIssues) { '{0,-14} {1}' -f 'Source issues', ($sourceIssues -join ' | ') }
+
+    $pending = @(
+        if ($counts.new) { "$($counts.new) to review" }
+        if ($counts.qualified -or $counts.cv) {
+            $preparing = [int]$counts.qualified + [int]$counts.cv
+            "$preparing in CV preparation"
+        }
+        if ($counts.ready) { "$($counts.ready) ready to email" }
+    )
+    $queue = if ($pending) { $pending -join ' | ' } else { 'No jobs waiting' }
+    '{0,-14} {1}' -f 'Queue', $queue
+
+    $held = @(
+        if ($counts.hold) { "$($counts.hold) need a closer review" }
+        if ($counts.unverified) { "$($counts.unverified) postings could not be verified" }
+    )
+    if ($held) { '{0,-14} {1}' -f 'On hold', ($held -join ' | ') }
+
+    $mailMode = if ($Snapshot.email_enabled) { 'On' } else { 'Paused' }
+    $lastSent = $Snapshot.deliveries | Where-Object status -eq 'sent' | Select-Object -First 1
+    $lastDelivery = $Snapshot.deliveries | Select-Object -First 1
+    $mail = @(
+        $mailMode
+        if ($lastSent) { 'Last sent ' + (Format-HuntStatusTime $lastSent.created) }
+        elseif (!$history.sent) { 'No matches emailed yet' }
+        if ($history.sent) { "$($history.sent) jobs emailed" }
+    )
+    '{0,-14} {1}' -f 'Email', ($mail -join ' | ')
+
+    if ($lastDelivery.status -eq 'uncertain' -or $history.uncertain) {
+        '{0,-14} {1}' -f 'Action needed', 'Check Gmail for an email with unconfirmed delivery.'
+    } elseif ($lastDelivery.status -eq 'failed') {
+        '{0,-14} {1}' -f 'Action needed', 'Latest email delivery failed.'
+    }
+    if ($review.finished -and $review.result.error) {
+        '{0,-14} {1}' -f 'Latest review', 'Queue review failed.'
+    }
+
+    $labels = @{qualified = 'Waiting for CV'; cv = 'Preparing CV'; ready = 'Ready to email'}
+    $matches = if ($null -ne $Snapshot.active_matches) { $Snapshot.active_matches }
+        else { @($Snapshot.jobs | Where-Object { $_.status -in @('qualified', 'cv', 'ready') } | Select-Object -First 3) }
+    if ($matches) {
+        ''
+        'Matches in progress'
+        foreach ($job in $matches) {
+            '  {0} | {1} | {2}/100 | {3}' -f $job.company, $job.title, $job.score, $labels[$job.status]
+        }
+    }
+}

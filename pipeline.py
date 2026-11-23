@@ -32,6 +32,10 @@ def utc_after(**kwargs):
     return (datetime.now(timezone.utc) + timedelta(**kwargs)).isoformat(timespec="seconds")
 
 
+def recent_job_cutoff():
+    return utc_after(minutes=-115)
+
+
 def settings():
     cfg = json.loads((ROOT / "preferences.example.json").read_text(encoding="utf-8"))
     cfg.update(json.loads((PRIVATE / "preferences.json").read_text(encoding="utf-8-sig")))
@@ -221,7 +225,7 @@ def defer_verification(db, row, error, stamp):
 def candidate_rows(db, status, *, limit, fresh=True):
     query = """SELECT * FROM jobs WHERE status=? AND mail_id IS NULL AND (retry_after IS NULL OR retry_after<=?)
                AND (?=0 OR last_seen>=?) ORDER BY score DESC, first_seen, id LIMIT ?"""
-    return db.execute(query, (status, now(), int(fresh), utc_after(minutes=-115), limit)).fetchall()
+    return db.execute(query, (status, now(), int(fresh), recent_job_cutoff(), limit)).fetchall()
 
 
 def refresh_policy(stamp):

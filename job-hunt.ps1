@@ -2,6 +2,7 @@
 param(
     [string]$CvRoot,
     [switch]$Status,
+    [switch]$StatusRaw,
     [switch]$Doctor,
     [switch]$Scan,
     [switch]$Process,
@@ -53,9 +54,22 @@ if ($EnableEmail -or $DisableEmail -or $BlockCompany) {
     return
 }
 
-if ($Status -or $Doctor -or $Scan -or $Process -or $Dismiss -or $Stop) {
+if ($Status -or $StatusRaw -or $Doctor -or $Scan -or $Process -or $Dismiss -or $Stop) {
+    if ($Status -and !$StatusRaw -and !(Test-Path -LiteralPath $envFile)) {
+        return 'Job Hunt has not been set up. Run job-hunt to start it.'
+    }
     if (-not (Test-Path -LiteralPath $envFile)) { throw 'Run job-hunt once to initialize local services.' }
-    if ($Status) { return Invoke-HuntApi '/status' }
+    if ($StatusRaw) { return Invoke-HuntApi '/status' }
+    if ($Status) {
+        try {
+            $snapshot = Invoke-HuntApi '/status' -Timeout 5
+        } catch {
+            if ($_.Exception.Response) { throw }
+            return 'Job Hunt status is unavailable. Run job-hunt to start the service.'
+        }
+        . (Join-Path $PSScriptRoot 'status.ps1')
+        return Format-HuntStatus $snapshot
+    }
     if ($Doctor) { return Invoke-HuntApi '/doctor' -Timeout 50 }
     if ($Scan) { return Invoke-HuntApi '/run/scan' 'Post' }
     if ($Process) { return Invoke-HuntApi '/run/process' 'Post' }
