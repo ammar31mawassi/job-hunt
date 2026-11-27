@@ -57,7 +57,7 @@ def database():
             id INTEGER PRIMARY KEY, stage TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, result TEXT
           );
           CREATE TABLE IF NOT EXISTS leads (
-            url TEXT PRIMARY KEY, title TEXT NOT NULL, seen TEXT NOT NULL, resolved INTEGER, company TEXT
+            url TEXT PRIMARY KEY, title TEXT NOT NULL, seen TEXT NOT NULL, resolved INTEGER, company TEXT, checked TEXT
           );
           CREATE TABLE IF NOT EXISTS deliveries (
             id TEXT PRIMARY KEY, created TEXT NOT NULL, status TEXT NOT NULL, message_id TEXT, detail TEXT
@@ -65,8 +65,10 @@ def database():
           CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, retry_after, last_seen);
         """)
         with db:
-            if "company" not in {column[1] for column in db.execute("PRAGMA table_info(leads)")}:
-                db.execute("ALTER TABLE leads ADD COLUMN company TEXT")
+            lead_columns = {column[1] for column in db.execute("PRAGMA table_info(leads)")}
+            for column in ("company", "checked"):
+                if column not in lead_columns:
+                    db.execute(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
             if "recheck" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN recheck INTEGER NOT NULL DEFAULT 0")
             yield db

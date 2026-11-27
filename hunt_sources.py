@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 from extract import job_objects, public_url
 
 AGENT = "JobHunt/1.0 (personal job alerts)"
+FREEHIRE_JOBS = "https://freehire.me/api/v1/jobs"
 MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il"}
 
 
@@ -31,7 +32,7 @@ def canonical(url):
         if match:
             return f"https://www.amazon.jobs/en/jobs/{match[1]}"
     if hostname == "linkedin.com" or hostname.endswith(".linkedin.com"):
-        match = re.search(r"/jobs/view/(?:[^/]*-)?(\d+)", path)
+        match = re.fullmatch(r"/(?:comm/)?jobs/view/(?:[^/]*-)?([0-9]+)", path)
         if not match:
             raise ValueError("Invalid LinkedIn job URL")
         return f"https://www.linkedin.com/jobs/view/{match[1]}"
@@ -429,7 +430,7 @@ def amazon_records(web, cfg):
 
 def freehire_records(web, cfg):
     for offset in (0, 50, 100):
-        page = web.json("https://freehire.me/api/v1/jobs/search",
+        page = web.json(FREEHIRE_JOBS + "/search",
                         q=cfg["query"], countries="il", limit=50, offset=offset)
         for job in page["data"]:
             if job.get("closed_at") or not all(job.get(k) for k in ("title", "company", "url")):
@@ -443,6 +444,48 @@ def freehire_records(web, cfg):
                 continue
         if len(page["data"]) < 50:
             break
+
+
+def linkedin_snapshot(item, alert_url):
+    match = re.fullmatch(r"https://www\.linkedin\.com/jobs/view/([0-9]+)", alert_url)
+    if not match or item.get("source") != "linkedin" or str(item.get("external_id")) != match[1]:
+        raise ValueError("Catalog entry refers to a different LinkedIn job ID")
+    if item.get("closed_at"):
+        raise PostingClosed("Catalog reports this posting is closed")
+    slug = item.get("public_slug") or ""
+    if not re.fullmatch(r"[a-z0-9-]{1,250}", slug):
+        raise ValueError("Invalid catalog posting slug")
+    posted = datetime.fromisoformat(item.get("posted_at") or "")
+    last_seen = datetime.fromisoformat(item.get("last_seen_at") or "")
+    if posted.tzinfo is None or last_seen.tzinfo is None or last_seen < datetime.now(timezone.utc) - timedelta(days=3):
+        raise ValueError("Catalog has no recent confirmation for this posting")
+    locations = [part.strip() for part in (item.get("location") or "").split(",") if part.strip()]
+    for country in item.get("countries") or []:
+        label = "Israel" if country.casefold() in {"il", "isr"} else country
+        if label.casefold() not in {part.casefold() for part in locations}:
+            locations.append(label)
+    lookup = FREEHIRE_JOBS + "/" + slug
+    job = record("linkedin-alerts", item.get("title"), item.get("company"), lookup,
+                 item.get("description"), ", ".join(locations), posted.isoformat(), listing_url=lookup,
+                 expires=item.get("application_deadline"))
+    return dict(job, url=alert_url)
+
+
+def search_linkedin_snapshot(web, url, title, company):
+    page = web.json(FREEHIRE_JOBS + "/search", q=f"{title} {company}", countries="il", limit=30)
+    for item in page["data"]:
+        try:
+            return linkedin_snapshot(item, url)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def verify_linkedin_snapshot(web, job):
+    lookup = job["listing_url"]
+    if not re.fullmatch(re.escape(FREEHIRE_JOBS) + r"/[a-z0-9-]{1,250}", lookup):
+        raise ValueError("Invalid catalog verification URL")
+    return linkedin_snapshot(web.json(lookup)["data"], job["url"])
 
 
 def firecrawl_hits(query):

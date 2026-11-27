@@ -2,16 +2,17 @@ import hashlib
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, linkedin_links, pdf_bytes
-from hunt_sources import PostingClosed, canonical, comeet_posting, description, greenhouse_posting, record, workday_posting
+from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
+                          search_linkedin_snapshot, workday_posting)
 from job_report import job_report
-from pipeline import defer_verification, send_ready
+from pipeline import defer_verification, send_ready, verify
 from screening import assess, completed_degree_blocker, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
 from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
@@ -217,6 +218,41 @@ class SourceTests(unittest.TestCase):
         """
         self.assertEqual(linkedin_links(content), {"https://www.linkedin.com/jobs/view/123":
                                                   {"title": "Software Intern", "company": "Violet Labs"}})
+
+    def test_alert_card_reads_company_from_the_next_row(self):
+        content = """
+            <table><tr><td><a href="https://www.linkedin.com/comm/jobs/view/123/?trk=mail">
+              <table><tbody><tr><td><a href="https://www.linkedin.com/jobs/view/software-intern-123">
+                Software Intern</a></td></tr>
+              <tr><td>Violet Labs&nbsp;·&nbsp;Haifa (Hybrid)</td></tr></tbody></table></a>
+            </td></tr><tr><td><a href="https://www.linkedin.com/jobs/view/234">Junior QA Engineer</a></td></tr>
+            </table>
+        """
+        self.assertEqual(linkedin_links(content), {
+            "https://www.linkedin.com/jobs/view/123": {"title": "Software Intern", "company": "Violet Labs"},
+            "https://www.linkedin.com/jobs/view/234": {"title": "Junior QA Engineer", "company": ""},
+        })
+
+    def test_catalog_resolves_and_rechecks_using_the_alert_job_id(self):
+        alert = "https://www.linkedin.com/jobs/view/123"
+        today = datetime.now(timezone.utc)
+        posting = {"source": "linkedin", "external_id": "123", "public_slug": "software-intern-violet-labs",
+                   "title": "Software Intern", "company": "Violet Labs", "location": "Haifa",
+                   "countries": ["il"], "description": "Requirements\nPython and Linux\n" * 15,
+                   "posted_at": today.isoformat(), "last_seen_at": today.isoformat()}
+        other = dict(posting, external_id="999", public_slug="another-violet-labs-job")
+        stale = dict(posting, last_seen_at=(today - timedelta(days=4)).isoformat())
+        replies = [{"data": [other, stale, posting]}, {"data": posting},
+                   {"data": dict(posting, closed_at=today.isoformat())}]
+        with patch("hunt_sources.Web.json", side_effect=replies) as read, patch("pipeline.public_url"):
+            web = Web()
+            job = search_linkedin_snapshot(web, alert, posting["title"], posting["company"])
+            self.assertEqual(job["url"], alert)
+            self.assertEqual(job["listing_url"], "https://freehire.me/api/v1/jobs/software-intern-violet-labs")
+            self.assertIn("Python and Linux", verify(web, job)["description"])
+            with self.assertRaises(PostingClosed):
+                verify(web, job)
+            self.assertEqual(read.call_args.args, (job["listing_url"],))
 
     def test_workday_rechecks_official_posting_state(self):
         job = record("mirror", "Software Intern", "Violet Labs",

@@ -5,6 +5,7 @@ import hashlib
 import html
 import imaplib
 import json
+import re
 import smtplib
 import ssl
 from contextlib import suppress
@@ -30,22 +31,46 @@ def credentials(cfg):
 
 
 def linkedin_links(content):
-    result = {}
+    anchors = []
     for link in BeautifulSoup(content, "html.parser").select("a[href]"):
-        title = link.get_text(" ", strip=True)
-        if not title or not relevant_title(title) or senior_title(title):
-            continue
         try:
             url = canonical(link["href"])
         except ValueError:
             continue
         if urlsplit(url).hostname == "www.linkedin.com":
-            parent = link.find_parent("td")
-            company = ""
-            if parent:
-                remainder = parent.get_text(" ", strip=True).removeprefix(title).strip()
-                if " · " in remainder:
-                    company = remainder.split(" · ", 1)[0].strip()
+            anchors.append((link, url))
+
+    # The alert can wrap a whole card in one link and repeat that link on its title.
+    # Identify where each card ends before reading its adjacent employer/location row.
+    card_urls = {}
+    for link, url in anchors:
+        for node in (link, *link.parents):
+            card_urls.setdefault(id(node), set()).add(url)
+
+    result = {}
+    for link, url in reversed(anchors):
+        title_fields = list(link.stripped_strings)
+        if not title_fields or len(card_urls[id(link)]) != 1:
+            continue
+        title = " ".join(title_fields)
+        company = ""
+        for card in (link, *link.parents):
+            if len(card_urls[id(card)]) != 1 or card.name in {"body", "html", "[document]"}:
+                break
+            fields = list(card.stripped_strings)
+            if not fields or fields[0] != title_fields[0]:
+                continue
+            for index, field in enumerate(fields[1:], 1):
+                parts = re.split(r"\s+[·•]\s+", field, maxsplit=1)
+                if len(parts) == 2 and all(parts):
+                    title = " ".join(fields[:index])
+                    company = parts[0]
+                    break
+            if company:
+                break
+        if not title or not relevant_title(title) or senior_title(title):
+            continue
+        if url not in result or (company and not result[url]["company"]):
             result[url] = {"title": title, "company": company}
     return result
 
@@ -61,7 +86,7 @@ def linkedin_alerts(cfg):
         status, data = mailbox.uid("SEARCH", "X-GM-RAW", query)
         if status != "OK":
             raise RuntimeError("Gmail alert query failed")
-        for uid in reversed(data[0].split()[-18:]):
+        for uid in reversed(data[0].split()[-50:]):
             status, response = mailbox.uid("FETCH", uid, "(BODY.PEEK[]<0.1500000>)")
             if status != "OK" or not response or not isinstance(response[0], tuple):
                 continue
@@ -70,7 +95,9 @@ def linkedin_alerts(cfg):
                 continue
             body = message.get_body(preferencelist=("html",))
             if body:
-                result.update(linkedin_links(body.get_content()))
+                for url, lead in linkedin_links(body.get_content()).items():
+                    if url not in result or (lead["company"] and not result[url]["company"]):
+                        result[url] = lead
     return result
 
 

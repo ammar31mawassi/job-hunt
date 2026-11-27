@@ -41,6 +41,11 @@ function Format-HuntStatus($Snapshot) {
     )
     if ($sourceIssues) { '{0,-14} {1}' -f 'Source issues', ($sourceIssues -join ' | ') }
 
+    $linkedin = $scan.result.sources | Where-Object id -eq 'linkedin-alerts' | Select-Object -First 1
+    if ($linkedin -and !$linkedin.error) {
+        '{0,-14} {1} leads from email | {2} newly linked to postings' -f 'LinkedIn', $linkedin.count, $linkedin.matched_to_posting
+    }
+
     $pending = @(
         if ($counts.new) { "$($counts.new) to review" }
         if ($counts.qualified -or $counts.cv) {

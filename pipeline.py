@@ -6,7 +6,7 @@ import os
 import re
 import smtplib
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,10 +17,11 @@ from engine import MODEL, ollama_json
 from extract import CVError, public_url
 from onboarding import validate_private
 
-from hunt_sources import PostingClosed, Web, fetch_sources, firecrawl_hits, greenhouse_posting, structured, workday_posting
+from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, greenhouse_posting,
+                          search_linkedin_snapshot, structured, verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, linkedin_alerts, pdf_bytes
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
-from storage import (CV_ROOT, PRIVATE, ROOT, STATE, company_key, database, hash_text, import_history, is_suppressed, job_keys,
+from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
                      json_text, now, payload_version, role_key, source_priority, suppress, upsert_job)
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
@@ -76,46 +77,84 @@ def save_source(db, result, at):
                (result["id"], json_text(result), at, count, retry))
 
 
-def import_linkedin(db, cfg, web, collected, at):
-    if not cfg["linkedin_alerts"]:
-        return None
+def import_linkedin(cfg, web, collected, at):
     try:
         alerts = linkedin_alerts(cfg)
     except (OSError, ValueError, RuntimeError, imaplib.IMAP4.error) as exc:
-        return {"id": "linkedin-alerts", "error": type(exc).__name__}
-    for url, lead in alerts.items():
-        db.execute("""INSERT INTO leads(url,title,seen,company) VALUES (?,?,?,?)
-                      ON CONFLICT(url) DO UPDATE SET company=excluded.company WHERE company IS NULL OR company=''""",
-                   (url, lead["title"], at, lead["company"]))
-    matches = 0
-    unresolved = db.execute("SELECT * FROM leads WHERE resolved IS NULL AND seen>=? ORDER BY seen DESC LIMIT 30",
-                            (utc_after(days=-cfg["max_age_days"]),)).fetchall()
-    for index, lead in enumerate(unresolved):
-        company = company_key(lead["company"] or "")
-        if not company:
-            continue
-        title = normalized(lead["title"])
-        exact = [job for job in collected if normalized(job["title"]) == title and company_key(job["company"]) == company]
-        if not exact and index < 3 and os.getenv("FIRECRAWL_API_KEY"):
+        return {"id": "linkedin-alerts", "error": type(exc).__name__}, {}
+    cutoff = utc_after(days=-cfg["max_age_days"])
+    with database() as db:
+        db.executemany("""INSERT INTO leads(url,title,seen,company) VALUES (?,?,?,?)
+                          ON CONFLICT(url) DO UPDATE SET title=excluded.title,company=excluded.company
+                          WHERE excluded.company!=''""",
+                       [(url, lead["title"], at, lead["company"]) for url, lead in alerts.items()])
+        unresolved = db.execute("""SELECT * FROM leads WHERE resolved IS NULL AND seen>=? AND coalesce(company,'')!=''
+                                   ORDER BY checked, seen DESC, rowid""", (cutoff,)).fetchall()
+        active = db.execute("""SELECT id, payload FROM jobs WHERE last_seen>=? AND mail_id IS NULL
+                               AND json_extract(payload,'$.source')='linkedin-alerts'
+                               AND json_extract(payload,'$.url') LIKE 'https://www.linkedin.com/jobs/view/%'
+                               AND status IN ('new','hold','unverified','qualified','cv','ready')
+                               ORDER BY last_seen""", (cutoff,)).fetchall()
+
+    by_role, links = defaultdict(list), defaultdict(list)
+    for job in collected:
+        by_role[role_key(job)].append(job)
+    searched, id_matches = [], 0
+    for lead in unresolved:
+        key = role_key(lead)
+        candidates = by_role[key]
+        priority = max(map(source_priority, candidates), default=0)
+        best = {candidate["url"]: candidate for candidate in candidates if source_priority(candidate) == priority}
+        job = next(iter(best.values())) if len(best) == 1 and priority >= 2 else None
+        if job is None and len(searched) < 10 and (not lead["checked"] or lead["checked"] <= utc_after(hours=-6)):
+            searched.append((at, lead["url"]))
             try:
-                links = firecrawl_hits(f'"{lead["title"]}" "{lead["company"]}" Israel careers -site:linkedin.com')
-                for url in links:
-                    try:
-                        candidate = structured(web, "linkedin-alerts", url)
-                        if normalized(candidate["title"]) == title and company_key(candidate["company"]) == company and candidate["direct"]:
-                            exact.append(candidate)
-                    except (ValueError, TypeError, KeyError, requests.RequestException):
-                        continue
-            except (ValueError, requests.RequestException):
+                snapshot = search_linkedin_snapshot(web, lead["url"], lead["title"], lead["company"])
+                if snapshot and role_key(snapshot) == key:
+                    job = snapshot
+                    id_matches += 1
+            except (ValueError, TypeError, KeyError, requests.RequestException):
                 pass
-        # Keep exact title and employer corroboration across sources.
-        if len({role_key(job) for job in exact}) != 1:
+            if job is None and len(searched) <= 3 and os.getenv("FIRECRAWL_API_KEY"):
+                job = search_alert_employer(web, lead, key)
+        if job:
+            links[job["url"]].append(lead["url"])
+            if job not in candidates:
+                collected.append(job)
+    matches = sum(map(len, links.values()))
+    active = [(row["id"], json.loads(row["payload"])) for row in active]
+    closed = []
+    for job_id, job in [(job_id, job) for job_id, job in active if job["url"] in alerts][:20]:
+        try:
+            fresh = verify_linkedin_snapshot(web, job)
+            if role_key(fresh) == role_key(job):
+                collected.append(fresh)
+                links[job["url"]].append(job["url"])
+        except PostingClosed:
+            closed.append((job_id,))
+        except (ValueError, TypeError, KeyError, requests.RequestException):
             continue
-        job = max(exact, key=source_priority)
-        job_id = upsert_job(db, job, at)
-        db.execute("UPDATE leads SET resolved=? WHERE url=?", (job_id, lead["url"]))
-        matches += 1
-    return {"id": "linkedin-alerts", "count": len(alerts), "matched_to_posting": matches}
+    with database() as db:
+        db.executemany("UPDATE leads SET checked=? WHERE url=?", searched)
+        db.executemany("UPDATE jobs SET status='filtered', detail='Application closed' WHERE id=?", closed)
+    return {"id": "linkedin-alerts", "count": len(alerts), "matched_to_posting": matches,
+            "matched_by_job_id": id_matches}, links
+
+
+def search_alert_employer(web, lead, key):
+    try:
+        links = firecrawl_hits(f'"{lead["title"]}" "{lead["company"]}" Israel careers -site:linkedin.com')
+    except (ValueError, requests.RequestException):
+        return None
+    matches = {}
+    for url in links:
+        try:
+            job = structured(web, "linkedin-alerts", url)
+            if job["direct"] and role_key(job) == key:
+                matches[job["url"]] = job
+        except (ValueError, TypeError, KeyError, requests.RequestException):
+            continue
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def scan():
@@ -128,16 +167,18 @@ def scan():
     for result, jobs in fetch_sources(web, [c for c in source_configs(cfg) if c["id"] not in cooldown]):
         results.append(result)
         collected.extend(jobs)
+    alert_links = {}
+    if cfg["linkedin_alerts"] and "linkedin-alerts" not in cooldown:
+        alert_result, alert_links = import_linkedin(cfg, web, collected, at)
+        results.append(alert_result)
     gates = Counter()
     with database() as db:
-        alert_result = import_linkedin(db, cfg, web, collected, at) if "linkedin-alerts" not in cooldown else None
-        if alert_result:
-            results.append(alert_result)
         for result in results:
             save_source(db, result, at)
         denied = set()
         for job in sorted(collected, key=source_priority, reverse=True):
             keys = job_keys(job)
+            links = alert_links.pop(job["url"], [])
             if denied.intersection(keys):
                 continue
             reason = initial_gate(job, cfg, blocked)
@@ -150,12 +191,22 @@ def scan():
                         db.execute("""UPDATE jobs SET status='filtered',detail=?,last_seen=? WHERE mail_id IS NULL
                                       AND status!='dismissed' AND id IN (SELECT job_id FROM aliases WHERE alias=?)""",
                                    (reason, at, alias))
-                continue
+                if not links:
+                    continue
             if is_suppressed(db, job):
-                gates["Previously delivered or reviewed"] += 1
+                if not reason:
+                    gates["Previously delivered or reviewed"] += 1
+                if links:
+                    db.executemany("""UPDATE leads SET resolved=(SELECT job_id FROM aliases WHERE alias=?)
+                                     WHERE url=?""", [(keys[0], url) for url in links])
                 continue
-            gates["Eligible for local review"] += 1
-            upsert_job(db, job, at)
+            if not reason:
+                gates["Eligible for local review"] += 1
+            job_id = upsert_job(db, job, at)
+            if reason:
+                db.execute("""UPDATE jobs SET status='filtered',detail=? WHERE id=? AND mail_id IS NULL
+                              AND status!='dismissed'""", (reason, job_id))
+            db.executemany("UPDATE leads SET resolved=? WHERE url=?", [(job_id, url) for url in links])
     return {"sources": results, "cooldown": sorted(cooldown), "screen": gates, "records": len(collected)}
 
 
@@ -168,7 +219,9 @@ def verify(web, job):
     fresh = None
     host = urlsplit(job["url"]).hostname or ""
     adapter = None
-    if host.endswith(".myworkdayjobs.com"):
+    if host == "www.linkedin.com" and job["source"] == "linkedin-alerts":
+        fresh = verify_linkedin_snapshot(web, job)
+    elif host.endswith(".myworkdayjobs.com"):
         adapter = workday_posting
     elif host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
         adapter = greenhouse_posting
@@ -367,7 +420,8 @@ def queue_cvs(cfg, blocked):
             submission = {"url": job["url"]}
             if month := assessment["result"].get("expected_graduation"):
                 submission["expected_graduation"] = month
-            if not (row["attempts"] % 2 and re.search(r"title|company|posting identity|quote", row["detail"] or "", re.I)):
+            if (urlsplit(job["url"]).hostname == "www.linkedin.com" or
+                    not (row["attempts"] % 2 and re.search(r"title|company|posting identity|quote", row["detail"] or "", re.I))):
                 submission["description"] = (f"Job title: {job['title']}\nEmployer: {job['company']}\n"
                                              f"Location: {job['location']}\nJob description\n{job['description']}")
             response = requests.post(f"{CV_URL}/jobs", json=submission, timeout=(4, 12))
