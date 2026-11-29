@@ -57,7 +57,8 @@ def database():
             id INTEGER PRIMARY KEY, stage TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, result TEXT
           );
           CREATE TABLE IF NOT EXISTS leads (
-            url TEXT PRIMARY KEY, title TEXT NOT NULL, seen TEXT NOT NULL, resolved INTEGER, company TEXT, checked TEXT
+            url TEXT PRIMARY KEY, title TEXT NOT NULL, seen TEXT NOT NULL, resolved INTEGER, company TEXT, checked TEXT,
+            last_error TEXT
           );
           CREATE TABLE IF NOT EXISTS deliveries (
             id TEXT PRIMARY KEY, created TEXT NOT NULL, status TEXT NOT NULL, message_id TEXT, detail TEXT
@@ -66,7 +67,7 @@ def database():
         """)
         with db:
             lead_columns = {column[1] for column in db.execute("PRAGMA table_info(leads)")}
-            for column in ("company", "checked"):
+            for column in ("company", "checked", "last_error"):
                 if column not in lead_columns:
                     db.execute(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
             if "recheck" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
@@ -80,6 +81,8 @@ def company_key(company):
     key = re.sub(r"\s+(inc|ltd|limited|llc|corp|corporation)(?:\s+israel)?$", "", normalized(company))
     if re.search(r"\b(?:amazon|annapurna labs)\b", key):
         return "amazon"
+    if key == "riverside fm":
+        return "riverside"
     return key
 
 

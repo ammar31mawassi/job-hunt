@@ -46,6 +46,12 @@ function Format-HuntStatus($Snapshot) {
         '{0,-14} {1} leads from email | {2} newly linked to postings' -f 'LinkedIn', $linkedin.count, $linkedin.matched_to_posting
     }
 
+    $hireme = $scan.result.sources | Where-Object id -eq 'hireme-alerts' | Select-Object -First 1
+    if ($hireme -and !$hireme.error) {
+        $unreadable = @($Snapshot.hireme_unreadable | Where-Object { $_ }).Count
+        '{0,-14} {1} leads from email | {2} newly linked | {3} need a readable posting' -f 'HireMe', $hireme.count, $hireme.matched_to_posting, $unreadable
+    }
+
     $pending = @(
         if ($counts.new) { "$($counts.new) to review" }
         if ($counts.qualified -or $counts.cv) {

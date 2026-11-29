@@ -26,6 +26,7 @@ job-hunt -Process                     # Advance the queue now
 job-hunt -Status                      # Read a short summary of scans, the queue and email
 (job-hunt -StatusRaw).jobs            # Read detailed decisions, fit, reasons and CV filenames
 (job-hunt -StatusRaw).sources         # Read source counts, failures and cooldowns
+(job-hunt -StatusRaw).hireme_unreadable # Read HireMe links waiting for a full posting
 (job-hunt -StatusRaw).deliveries      # Read Gmail acceptance or uncertain sends
 job-hunt -BlockCompany 'Example Co'   # Add an employer alias privately
 job-hunt -Dismiss 42                  # Suppress this posting and its role fingerprint
@@ -35,6 +36,8 @@ job-hunt -Stop                        # Stop the Job Hunt services
 ```
 
 CV files remain in Evidence CV's local `output/`. Applications stay under your control. Failed PDF generation stays in the local queue with a retry time.
+
+Set `hireme_alerts` to `true` in the private preferences to include HireMeTech match digests. Job Hunt reads the digest in Gmail, removes tracking from the job links locally, and checks each lead against the full listing or a corroborating employer listing. The digest's fit score is ignored. Leads awaiting a readable posting are retried within the configured age window.
 
 The private `graduation_by_semesters` setting maps confirmed semester counts to expected graduation months in `YYYY-MM` form. Approve those months in the in-progress education entry's `expected_graduation_options` in Evidence CV, then reseal the local profile. Build the Evidence CV worker with support for the optional `expected_graduation` request before using this setting. The digest flags completed-bachelor's postings considered under `consider_completed_bachelors` and eligible remote listings whose country the employer should confirm.
 

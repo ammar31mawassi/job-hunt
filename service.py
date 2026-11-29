@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 
-from pipeline import advance, doctor, recent_job_cutoff, scan, settings
+from pipeline import advance, doctor, recent_job_cutoff, scan, settings, utc_after
 from storage import database, job_keys, json_text, now, role_key, suppress
 
 LOG = logging.getLogger("job-hunt")
@@ -113,13 +113,21 @@ def status():
             ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'cv' THEN 1 ELSE 2 END, score DESC, id
             LIMIT 3
         """, (cutoff,))]
+        hireme_unreadable = [dict(row) for row in db.execute("""
+            SELECT title, company, url, last_error AS reason FROM leads
+            WHERE resolved IS NULL AND last_error IS NOT NULL AND seen>=?
+            AND url GLOB 'https://hiremetech.com/en-il/job/*'
+            ORDER BY checked DESC, rowid
+        """, (utc_after(days=-cfg["max_age_days"]),))]
         return {"busy": any(not r["finished"] for r in runs.values()), "email_enabled": cfg["send_email"],
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,
                 "queue_counts": queue_counts, "active_matches": active_matches,
+                "hireme_unreadable": hireme_unreadable,
                 "deliveries": [dict(r) for r in db.execute("SELECT * FROM deliveries ORDER BY created DESC LIMIT 10")],
                 "linkedin_leads": dict(db.execute("""SELECT CASE WHEN resolved IS NULL THEN 'unresolved' ELSE 'resolved' END,
-                                                     count(*) FROM leads GROUP BY 1"""))}
+                                                     count(*) FROM leads
+                                                     WHERE url GLOB 'https://www.linkedin.com/jobs/view/*' GROUP BY 1"""))}
 
 
 @app.post("/jobs/{job_id}/dismiss", dependencies=[Depends(authorize)])

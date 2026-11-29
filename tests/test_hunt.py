@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
-from hunt_mail import digest, linkedin_links, pdf_bytes
+from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
                           search_linkedin_snapshot, workday_posting)
 from job_report import job_report
-from pipeline import defer_verification, send_ready, verify
+from pipeline import defer_verification, import_hireme, send_ready, verify
 from screening import assess, completed_degree_blocker, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
-from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
+from storage import company_key, database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
 class ScreeningTests(unittest.TestCase):
@@ -199,6 +199,7 @@ class SourceTests(unittest.TestCase):
                          "Requirements\n1+ years of experience")
 
     def test_aliases(self):
+        self.assertEqual(company_key("Riverside.fm"), company_key("Riverside"))
         self.assertEqual(canonical("https://amazon.jobs/en/jobs/1234/test?utm_source=mirror"),
                          "https://www.amazon.jobs/en/jobs/1234")
         self.assertEqual(canonical("https://www.linkedin.com/comm/jobs/view/123456?trk=mail"),
@@ -253,6 +254,18 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(PostingClosed):
                 verify(web, job)
             self.assertEqual(read.call_args.args, (job["listing_url"],))
+
+    def test_hireme_uses_the_job_link_and_discards_tracking_and_other_actions(self):
+        content = """
+            <table><tr><td>Violet Labs <span>88%</span><div>
+                <a href="https://example.r.eu-west-1.awstrack.me/L0/https:%2F%2Fhiremetech.com%2Fhe-il%2Fjob%2F123%3Futm_source=email/1/opaque/hash">Junior Software Engineer</a>
+            </div><div>Haifa</div><a href="https://hiremetech.com/en-il/job/123?tailor=1">Tailor my CV for this job</a>
+            <a href="https://hiremetech.com/en-il/job/123">APPLY NOW</a></td></tr>
+            <tr><td>Wrong employer <span>99%</span><a href="https://hiremetech.com.example.org/job/456">Software Intern</a></td></tr>
+            <tr><td>Wrong employer <span>99%</span><a href="https://hiremetech.com/en-il/unsubscribe">Software Intern</a></td></tr></table>
+        """
+        self.assertEqual(hireme_links(content), {"https://hiremetech.com/en-il/job/123":
+                                                {"title": "Junior Software Engineer", "company": "Violet Labs"}})
 
     def test_workday_rechecks_official_posting_state(self):
         job = record("mirror", "Software Intern", "Violet Labs",
@@ -325,6 +338,22 @@ class PersistenceTests(unittest.TestCase):
         self.addCleanup(self.patch.stop)
         self.job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
                           "Requirements\nPython", "Israel", direct=True)
+
+    def test_hireme_links_the_employer_posting_and_keeps_unreadable_leads(self):
+        resolved = "https://hiremetech.com/en-il/job/123"
+        unreadable = "https://hiremetech.com/en-il/job/456"
+        alerts = {resolved: {"title": "Software Intern", "company": "Violet Labs"},
+                  unreadable: {"title": "Software Intern", "company": "Other Labs"}}
+        with patch("pipeline.hireme_alerts", return_value=alerts), patch("pipeline.structured", side_effect=ValueError), \
+                patch("pipeline.freehire_records", return_value=[]), patch.dict("pipeline.os.environ", FIRECRAWL_API_KEY=""):
+            summary, links = import_hireme({"max_age_days": 14}, Web(), [self.job], now())
+        self.assertEqual(links, {self.job["url"]: [resolved]})
+        self.assertEqual(summary["matched_to_posting"], 1)
+        self.assertEqual([row["url"] for row in summary["unreadable"]], [unreadable])
+        with database() as db:
+            row = db.execute("SELECT checked,last_error FROM leads WHERE url=?", (unreadable,)).fetchone()
+            self.assertTrue(row["checked"])
+            self.assertIn("no verified match elsewhere", row["last_error"])
 
     def test_repeated_verification_failures_are_parked_until_posting_changes(self):
         with database() as db:

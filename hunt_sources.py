@@ -18,7 +18,8 @@ from extract import job_objects, public_url
 
 AGENT = "JobHunt/1.0 (personal job alerts)"
 FREEHIRE_JOBS = "https://freehire.me/api/v1/jobs"
-MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il"}
+MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il",
+           "hiremetech.com", "www.hiremetech.com"}
 
 
 def canonical(url):
@@ -428,10 +429,9 @@ def amazon_records(web, cfg):
             break
 
 
-def freehire_records(web, cfg):
-    for offset in (0, 50, 100):
-        page = web.json(FREEHIRE_JOBS + "/search",
-                        q=cfg["query"], countries="il", limit=50, offset=offset)
+def freehire_records(web, cfg, *, pages=3):
+    for offset in range(0, 50 * pages, 50):
+        page = web.json(FREEHIRE_JOBS + "/search", q=cfg["query"], countries="il", limit=50, offset=offset)
         for job in page["data"]:
             if job.get("closed_at") or not all(job.get(k) for k in ("title", "company", "url")):
                 continue

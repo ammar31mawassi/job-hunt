@@ -10,6 +10,7 @@
   "graduation_by_semesters": {},
   "send_email": false,
   "linkedin_alerts": false,
+  "hireme_alerts": false,
   "preferred_tracks": [
     "AI software and ML engineering",
     "Backend and full-stack engineering",

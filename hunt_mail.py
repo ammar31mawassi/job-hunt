@@ -13,13 +13,16 @@ from datetime import date
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_sources import canonical
 from job_report import job_report
 from screening import relevant_title, senior_title
+
+HIREME_SENDER = "agent@agent.hiremetech.com"
+LINKEDIN_SENDER = "jobalerts-noreply@linkedin.com"
 
 
 def credentials(cfg):
@@ -75,14 +78,13 @@ def linkedin_links(content):
     return result
 
 
-def linkedin_alerts(cfg):
+def alert_bodies(cfg, sender, *, subject_pattern=None):
     username, password = credentials(cfg)
-    result = {}
     with imaplib.IMAP4_SSL("imap.gmail.com", ssl_context=ssl.create_default_context(), timeout=15) as mailbox:
         mailbox.login(username, password)
         if mailbox.select("INBOX", readonly=True)[0] != "OK":
             raise RuntimeError("Gmail inbox unavailable")
-        query = f'"newer_than:{cfg["max_age_days"]}d from:jobalerts-noreply@linkedin.com"'
+        query = f'"newer_than:{cfg["max_age_days"]}d from:{sender}"'
         status, data = mailbox.uid("SEARCH", "X-GM-RAW", query)
         if status != "OK":
             raise RuntimeError("Gmail alert query failed")
@@ -91,13 +93,52 @@ def linkedin_alerts(cfg):
             if status != "OK" or not response or not isinstance(response[0], tuple):
                 continue
             message = email.message_from_bytes(response[0][1], policy=policy.default)
-            if email.utils.parseaddr(str(message["From"]))[1].casefold() != "jobalerts-noreply@linkedin.com":
+            if email.utils.parseaddr(str(message["From"]))[1].casefold() != sender:
+                continue
+            if subject_pattern and not re.search(subject_pattern, str(message["Subject"]), re.I):
                 continue
             body = message.get_body(preferencelist=("html",))
             if body:
-                for url, lead in linkedin_links(body.get_content()).items():
-                    if url not in result or (lead["company"] and not result[url]["company"]):
-                        result[url] = lead
+                yield body.get_content()
+
+
+def linkedin_alerts(cfg):
+    result = {}
+    for body in alert_bodies(cfg, LINKEDIN_SENDER):
+        for url, lead in linkedin_links(body).items():
+            if url not in result or (lead["company"] and not result[url]["company"]):
+                result[url] = lead
+    return result
+
+
+def hireme_links(content):
+    result = {}
+    for link in BeautifulSoup(content, "html.parser").select("a[href]"):
+        try:
+            target = urlsplit(link["href"])
+            if (target.hostname or "").endswith(".awstrack.me") and target.path.startswith("/L0/"):
+                target = urlsplit(unquote(target.path.split("/", 3)[2]))
+        except ValueError:
+            continue
+        match = re.fullmatch(r"/(?:en-il/|he-il/)?job/([0-9]+)/?", target.path)
+        if target.scheme != "https" or target.netloc not in {"hiremetech.com", "www.hiremetech.com"} or not match:
+            continue
+        title = link.get_text(" ", strip=True)
+        if not relevant_title(title) or senior_title(title):
+            continue
+        card = link.find_parent("td")
+        fields = list(card.stripped_strings) if card else []
+        if len(fields) >= 3 and re.fullmatch(r"\d{1,3}%", fields[1]) and title == fields[2]:
+            url = f"https://hiremetech.com/en-il/job/{match[1]}"
+            result[url] = {"title": title, "company": fields[0]}
+    return result
+
+
+def hireme_alerts(cfg):
+    result = {}
+    for body in alert_bodies(cfg, HIREME_SENDER, subject_pattern=r"\b\d+ new job match(?:es)? today\b"):
+        for url, lead in hireme_links(body).items():
+            result.setdefault(url, lead)
     return result
 
 

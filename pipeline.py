@@ -17,9 +17,9 @@ from engine import MODEL, ollama_json
 from extract import CVError, public_url
 from onboarding import validate_private
 
-from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, greenhouse_posting,
+from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, freehire_records, greenhouse_posting,
                           search_linkedin_snapshot, structured, verify_linkedin_snapshot, workday_posting)
-from hunt_mail import credentials, deliver, digest, linkedin_alerts, pdf_bytes
+from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
                      json_text, now, payload_version, role_key, source_priority, suppress, upsert_job)
@@ -44,7 +44,7 @@ def settings():
                          ("max_pdfs_per_tick", 1, 8), ("mail_batch_size", 1, 5)):
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
-    for name in ("send_email", "linkedin_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
+    for name in ("send_email", "linkedin_alerts", "hireme_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
                  "consider_completed_bachelors"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
@@ -77,6 +77,19 @@ def save_source(db, result, at):
                (result["id"], json_text(result), at, count, retry))
 
 
+def remember_alerts(db, alerts, at):
+    db.executemany("""INSERT INTO leads(url,title,seen,company) VALUES (?,?,?,?)
+                      ON CONFLICT(url) DO UPDATE SET title=excluded.title,company=excluded.company
+                      WHERE excluded.company!=''""",
+                   [(url, lead["title"], at, lead["company"]) for url, lead in alerts.items()])
+
+
+def unique_alert_posting(candidates, *, minimum_priority=1):
+    priority = max(map(source_priority, candidates), default=0)
+    best = {job["url"]: job for job in candidates if source_priority(job) == priority}
+    return next(iter(best.values())) if len(best) == 1 and priority >= minimum_priority else None
+
+
 def import_linkedin(cfg, web, collected, at):
     try:
         alerts = linkedin_alerts(cfg)
@@ -84,11 +97,9 @@ def import_linkedin(cfg, web, collected, at):
         return {"id": "linkedin-alerts", "error": type(exc).__name__}, {}
     cutoff = utc_after(days=-cfg["max_age_days"])
     with database() as db:
-        db.executemany("""INSERT INTO leads(url,title,seen,company) VALUES (?,?,?,?)
-                          ON CONFLICT(url) DO UPDATE SET title=excluded.title,company=excluded.company
-                          WHERE excluded.company!=''""",
-                       [(url, lead["title"], at, lead["company"]) for url, lead in alerts.items()])
+        remember_alerts(db, alerts, at)
         unresolved = db.execute("""SELECT * FROM leads WHERE resolved IS NULL AND seen>=? AND coalesce(company,'')!=''
+                                   AND url GLOB 'https://www.linkedin.com/jobs/view/*'
                                    ORDER BY checked, seen DESC, rowid""", (cutoff,)).fetchall()
         active = db.execute("""SELECT id, payload FROM jobs WHERE last_seen>=? AND mail_id IS NULL
                                AND json_extract(payload,'$.source')='linkedin-alerts'
@@ -103,9 +114,7 @@ def import_linkedin(cfg, web, collected, at):
     for lead in unresolved:
         key = role_key(lead)
         candidates = by_role[key]
-        priority = max(map(source_priority, candidates), default=0)
-        best = {candidate["url"]: candidate for candidate in candidates if source_priority(candidate) == priority}
-        job = next(iter(best.values())) if len(best) == 1 and priority >= 2 else None
+        job = unique_alert_posting(candidates, minimum_priority=2)
         if job is None and len(searched) < 10 and (not lead["checked"] or lead["checked"] <= utc_after(hours=-6)):
             searched.append((at, lead["url"]))
             try:
@@ -157,6 +166,95 @@ def search_alert_employer(web, lead, key):
     return next(iter(matches.values())) if len(matches) == 1 else None
 
 
+def read_hireme_posting(web, lead, candidates):
+    key = role_key(lead)
+    try:
+        job = structured(web, "hireme-alerts", lead["url"])
+        if role_key(job) == key and len(job["description"]) >= 300:
+            return job, None
+        reason = "HireMe page did not contain a matching full posting"
+    except PostingClosed:
+        return None, "HireMe reports the posting closed"
+    except requests.HTTPError as exc:
+        reason = f"HireMe page returned HTTP {exc.response.status_code}"
+    except (ValueError, TypeError, KeyError, requests.RequestException):
+        reason = "HireMe page did not expose a full posting"
+
+    try:
+        query = f'{lead["title"]} {lead["company"]}'
+        candidates = [*candidates, *(job for job in freehire_records(
+            web, {"id": "hireme-alerts", "query": query}, pages=1) if role_key(job) == key)]
+    except (ValueError, TypeError, KeyError, requests.RequestException):
+        pass
+    match = unique_alert_posting(candidates)
+    if match:
+        try:
+            job = verify(web, dict(match, source="hireme-alerts", direct=False))
+            if len(job["description"]) >= 300:
+                return job, None
+        except (ValueError, TypeError, KeyError, requests.RequestException):
+            pass
+    if os.getenv("FIRECRAWL_API_KEY") and (job := search_alert_employer(web, lead, key)):
+        return dict(job, source="hireme-alerts", direct=False), None
+    return None, reason + ("; several employer matches" if not match and candidates else "; no verified match elsewhere")
+
+
+def import_hireme(cfg, web, collected, at):
+    try:
+        alerts = hireme_alerts(cfg)
+    except (OSError, ValueError, RuntimeError, imaplib.IMAP4.error) as exc:
+        return {"id": "hireme-alerts", "error": type(exc).__name__}, {}
+    cutoff = utc_after(days=-cfg["max_age_days"])
+    with database() as db:
+        remember_alerts(db, alerts, at)
+        leads = db.execute("""SELECT * FROM leads WHERE resolved IS NULL AND seen>=?
+                              AND url GLOB 'https://hiremetech.com/en-il/job/*'
+                              ORDER BY checked, seen DESC, rowid""", (cutoff,)).fetchall()
+        saved = [json.loads(row[0]) for row in db.execute("SELECT payload FROM jobs WHERE last_seen>=?", (cutoff,))]
+        active = db.execute("""SELECT jobs.id,jobs.payload,leads.url FROM jobs JOIN leads ON leads.resolved=jobs.id
+                               WHERE leads.url GLOB 'https://hiremetech.com/en-il/job/*'
+                               AND leads.seen>=? AND json_extract(payload,'$.source')='hireme-alerts'
+                               AND status IN ('new','hold','unverified','qualified','cv','ready')
+                               ORDER BY jobs.last_seen LIMIT 12""", (cutoff,)).fetchall()
+    by_role, saved_by_role, links = defaultdict(list), defaultdict(list), defaultdict(list)
+    for job in collected:
+        if urlsplit(job["url"]).hostname != "www.linkedin.com":
+            by_role[role_key(job)].append(job)
+    for job in saved:
+        if job["source"] != "hireme-alerts" and urlsplit(job["url"]).hostname != "www.linkedin.com":
+            saved_by_role[role_key(job)].append(job)
+    checked, unreadable, closed = [], [], []
+    for lead in leads:
+        key = role_key(lead)
+        job = unique_alert_posting(by_role[key], minimum_priority=2)
+        if not job and len(checked) < 12 and (not lead["checked"] or lead["checked"] <= utc_after(hours=-6)):
+            job, reason = read_hireme_posting(web, lead, by_role[key] or saved_by_role[key])
+            checked.append((at, reason, lead["url"]))
+            if reason:
+                unreadable.append({k: lead[k] for k in ("url", "title", "company")} | {"reason": reason})
+        if job:
+            links[job["url"]].append(lead["url"])
+            if job not in collected:
+                collected.append(job)
+    matches = sum(map(len, links.values()))
+    for row in active:
+        job = json.loads(row["payload"])
+        try:
+            fresh = verify(web, job)
+            if fresh not in collected:
+                collected.append(fresh)
+            links[fresh["url"]].append(row["url"])
+        except PostingClosed:
+            closed.append((row["id"],))
+        except (ValueError, TypeError, KeyError, requests.RequestException):
+            continue
+    with database() as db:
+        db.executemany("UPDATE leads SET checked=?,last_error=? WHERE url=?", checked)
+        db.executemany("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", closed)
+    return {"id": "hireme-alerts", "count": len(alerts), "matched_to_posting": matches,
+            "unreadable": unreadable}, links
+
+
 def scan():
     cfg, blocked = settings()
     at, web = now(), Web()
@@ -171,6 +269,11 @@ def scan():
     if cfg["linkedin_alerts"] and "linkedin-alerts" not in cooldown:
         alert_result, alert_links = import_linkedin(cfg, web, collected, at)
         results.append(alert_result)
+    if cfg["hireme_alerts"] and "hireme-alerts" not in cooldown:
+        alert_result, hireme_links = import_hireme(cfg, web, collected, at)
+        results.append(alert_result)
+        for url, links in hireme_links.items():
+            alert_links.setdefault(url, []).extend(links)
     gates = Counter()
     with database() as db:
         for result in results:
@@ -197,7 +300,7 @@ def scan():
                 if not reason:
                     gates["Previously delivered or reviewed"] += 1
                 if links:
-                    db.executemany("""UPDATE leads SET resolved=(SELECT job_id FROM aliases WHERE alias=?)
+                    db.executemany("""UPDATE leads SET last_error=NULL,resolved=(SELECT job_id FROM aliases WHERE alias=?)
                                      WHERE url=?""", [(keys[0], url) for url in links])
                 continue
             if not reason:
@@ -206,7 +309,7 @@ def scan():
             if reason:
                 db.execute("""UPDATE jobs SET status='filtered',detail=? WHERE id=? AND mail_id IS NULL
                               AND status!='dismissed'""", (reason, job_id))
-            db.executemany("UPDATE leads SET resolved=? WHERE url=?", [(job_id, url) for url in links])
+            db.executemany("UPDATE leads SET resolved=?,last_error=NULL WHERE url=?", [(job_id, url) for url in links])
     return {"sources": results, "cooldown": sorted(cooldown), "screen": gates, "records": len(collected)}
 
 
@@ -547,7 +650,7 @@ def doctor():
     names = {item["name"] for item in tags.json()["models"]}
     if missing := {MODEL, CRITIC, worker.json()["model"]} - names:
         raise ValueError("Missing local Ollama models " + ", ".join(sorted(missing)))
-    if cfg["send_email"] or cfg["linkedin_alerts"]:
+    if cfg["send_email"] or cfg["linkedin_alerts"] or cfg["hireme_alerts"]:
         username, password = credentials(cfg)
         if cfg["send_email"]:
             import ssl
@@ -555,4 +658,5 @@ def doctor():
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=15) as server:
                 server.login(username, password)
     return {"approved_evidence": True, "models": [MODEL, CRITIC], "source_count": len(source_configs(cfg)),
-            "employer_aliases": len(blocked), "gmail": cfg["send_email"], "linkedin_alerts": cfg["linkedin_alerts"]}
+            "employer_aliases": len(blocked), "gmail": cfg["send_email"], "linkedin_alerts": cfg["linkedin_alerts"],
+            "hireme_alerts": cfg["hireme_alerts"]}
