@@ -10,6 +10,8 @@ param(
     [switch]$EnableEmail,
     [switch]$DisableEmail,
     [int]$Dismiss,
+    [ValidateRange(1,2147483647)]
+    [int]$Prepare,
     [string]$BlockCompany
 )
 $ErrorActionPreference = 'Stop'
@@ -54,7 +56,7 @@ if ($EnableEmail -or $DisableEmail -or $BlockCompany) {
     return
 }
 
-if ($Status -or $StatusRaw -or $Doctor -or $Scan -or $Process -or $Dismiss -or $Stop) {
+if ($Status -or $StatusRaw -or $Doctor -or $Scan -or $Process -or $Dismiss -or $Prepare -or $Stop) {
     if ($Status -and !$StatusRaw -and !(Test-Path -LiteralPath $envFile)) {
         return 'Job Hunt has not been set up. Run job-hunt to start it.'
     }
@@ -74,6 +76,28 @@ if ($Status -or $StatusRaw -or $Doctor -or $Scan -or $Process -or $Dismiss -or $
     if ($Scan) { return Invoke-HuntApi '/run/scan' 'Post' }
     if ($Process) { return Invoke-HuntApi '/run/process' 'Post' }
     if ($Dismiss) { return Invoke-HuntApi "/jobs/$Dismiss/dismiss" 'Post' }
+    if ($Prepare) {
+        try {
+            $job = Invoke-HuntApi "/jobs/$Prepare/prepare" 'Post'
+        } catch {
+            $message = $_.ErrorDetails.Message
+            if ($message) {
+                $detail = ($message | ConvertFrom-Json -ErrorAction SilentlyContinue).detail
+                if ($detail) { throw $detail }
+            }
+            throw
+        }
+        "Job Hunt #$($job.id) | $($job.company) | $($job.title)"
+        switch ($job.status) {
+            'requested' { 'Application packet requested. Job Hunt will recheck the posting before preparing your CV.' }
+            'qualified' { 'Waiting for CV preparation.' }
+            'cv' { 'Preparing your CV.' }
+            'ready' { 'Application packet ready. Check the delivery queue.' }
+            'sent' { 'Application packet already emailed.' }
+            default { "Delivery status $($job.status). Check job-hunt -Status." }
+        }
+        return
+    }
     Invoke-HuntCompose stop
     return
 }

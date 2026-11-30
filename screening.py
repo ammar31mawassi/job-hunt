@@ -62,6 +62,14 @@ CS_ROUTE = re.compile(r"computer science|(?:related|relevant) (?:degree|discipli
                       r"מדעי המחשב|תחום (?:דומה|קשור|רלוונטי)", re.I)
 GPA = re.compile(r"\bgpa\b|grade.point average|(?:academic |grade )average\s*(?:of\s*)?(?:[≥>]|\d|above)|"
                  r"ממוצע(?: ציונים)?\s*(?:של\s*)?(?:\d|[≥>])", re.I)
+GPA_CUTOFF = re.compile(
+    r"(?:\b(?:a|an)\s+)?(?:\bminimum\s+)?(?:\bcumulative\s+)?"
+    r"(?:\bgpa\b|\bgrade[ -]point average\b|\b(?:academic |grade )?average\b|ממוצע(?: ציונים)?)"
+    r"\s*[:=]?\s*(?:of\s+|(?:must be|is)\s+|של\s+)?"
+    r"(?P<cmp>at least|minimum(?: of)?|above|over|greater than|≥|>=|>|לפחות|מעל)?\s*"
+    r"(?P<score>\d{1,3}(?:\.\d+)?)(?!\d|\.\d)\s*"
+    r"(?:(?:/|out of|מתוך|on a)\s*(?P<scale>\d{1,3}(?:\.\d+)?)(?:[- ]point scale)?)?\s*%?"
+    r"(?:\s*(?:\+|or (?:above|higher|more)|and (?:above|higher)|ומעלה))?", re.I)
 OTHER_CONDITION = re.compile(r"citizenship|clearance|work authori|\bavailability\b|(?:days|hours) per week|"
                              r"nationality|אזרחות|סיווג|זמינות", re.I)
 NUMBER = r"\d+|one|two|three|four|five|six|seven|שני|שתיים|שלוש(?:ה)?|ארבע(?:ה)?|חמש(?:ה)?|שש(?:ה)?"
@@ -223,12 +231,40 @@ def get_tracks(title, preferences):
     return hits or list(preferences[-1:])
 
 
-def model_items(body):
+def confirmed_gpa_clause(text, floor):
+    if floor is None:
+        return text, False
+    match = GPA_CUTOFF.search(text)
+    if not match:
+        return text, False
+    score = float(match["score"])
+    scale = match["scale"]
+    if (scale and float(scale) != 100) or (not scale and score <= 10):
+        return text, False
+    strict = (match["cmp"] or "").casefold() in {"above", "over", "greater than", ">", "מעל"}
+    if score > floor or (strict and score == floor):
+        return text, False
+    before, after = text[:match.start()].rstrip(), text[match.end():].lstrip()
+    before = re.sub(r"\s+(?:and|with|plus)\s*[,;&(]*$|[,&(;:]$", "", before, flags=re.I).rstrip()
+    before = re.sub(r"^(?:requires?|required|minimum)\s*:?$", "", before, flags=re.I)
+    after = re.sub(r"^[),.;:\s]+", "", after)
+    if not before:
+        after = re.sub(r"^(?:and|plus|with|ו)\s+", "", after, flags=re.I)
+        after = re.sub(r"^(?:is required|required|minimum|mandatory)\s*[.\s]*$", "", after, flags=re.I)
+    elif after.lower().startswith(("and ", "plus ", "with ")):
+        after = "and " + after.split(maxsplit=1)[1]
+    return " ".join(value for value in (before, after) if value).strip(), True
+
+
+def model_items(body, *, gpa_floor=None):
     candidates = qualifications(body)
-    signals = re.compile(r"experience|degree|enrol|graduat|student|skills|knowledge|familiar|proficien|"
+    signals = re.compile(r"experience|degree|enrol|graduat|student|skills|knowledge|familiar|proficien|gpa|grade.point average|"
                          r"ability|eligib|citizenship|ני?סיון|דרישות|סטודנט|תואר|היכרות|ידע|יכולת|בדיקות|יתרון", re.I)
+    for item in candidates:
+        if item["type"] != "preferred":
+            item["text"], _ = confirmed_gpa_clause(item["text"], gpa_floor)
     items = [x for x in candidates if len(x["text"]) <= 650 and
-             (x["type"] != "unspecified" or signals.search(x["text"]) or TOOLS.search(x["text"]))]
+             x["text"] and (x["type"] != "unspecified" or signals.search(x["text"]) or GPA.search(x["text"]) or TOOLS.search(x["text"]))]
     items.sort(key=lambda x: (x["type"] != "required", not bool(signals.search(x["text"]))))
     return items[:42]
 
@@ -303,7 +339,8 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
     if education_reason or (degree_gap and not degree_flexible):
         return {"decision": "reject", "why": education_reason or "Requires a completed degree",
                 "score": 0, "gaps": [degree_gap]}
-    items = model_items(job["description"])
+    gpa_floor = cfg.get("confirmed_gpa_floor")
+    items = model_items(job["description"], gpa_floor=gpa_floor)
     if not items:
         return {"decision": "hold", "why": "No usable qualification evidence", "score": 0}
     rmap = {item["id"]: item for item in items}
@@ -342,7 +379,8 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
                 covered_education.add(rid)
     facts = {"title": job["title"], "location": job["location"],
              "assessment_date": datetime.now(timezone.utc).date().isoformat(), "candidate_education": profile_facts,
-             "candidate_professional_years": 0, "candidate_availability": profile.get("availability", ""),
+             "candidate_professional_years": cfg.get("professional_experience_years", 0),
+             "candidate_availability": profile.get("availability", ""),
              "requirements": items}
     if plan:
         facts.update(candidate_remaining_semesters=plan[0], candidate_expected_graduation=plan[1],
@@ -416,11 +454,10 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
     uncertain = list(dict.fromkeys(rid for rid in analysis["uncertain_ids"] + critique["uncertain_ids"]
                                   if rmap[rid]["type"] != "preferred" and rid not in exact_skill
                                   and rid not in covered_education))
-    if plan:
-        # Unknown grades are a review item rather than a claim that a threshold was missed.
-        unknown_grades = {rid for rid, item in rmap.items() if item["type"] == "required" and GPA.search(item["text"])}
-        blockers = [rid for rid in blockers if rid not in unknown_grades]
-        uncertain = list(dict.fromkeys([*uncertain, *sorted(unknown_grades)]))
+    # GPA thresholds that remain in the review need confirmation from the candidate.
+    unknown_grades = {rid for rid, item in rmap.items() if item["type"] == "required" and GPA.search(item["text"])}
+    blockers = [rid for rid in blockers if rid not in unknown_grades or OTHER_CONDITION.search(rmap[rid]["text"])]
+    uncertain = list(dict.fromkeys([*uncertain, *sorted(unknown_grades)]))
     matches = {}
     for rid, eid in proposed.items():
         text = rmap[rid]["text"]
@@ -471,6 +508,9 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
         notes.append("Remote posting. Confirm that the employer accepts applicants working from Israel.")
     result = {"decision": decision, "why": why, "score": score, "tracks": tracks, "matches": list(matches.values()),
               "gaps": gaps, "review": [analysis["level"], critique["level"]], "eligibility_notes": notes}
+    if not unknown_grades and any(item["type"] != "preferred" and confirmed_gpa_clause(item["text"], gpa_floor)[1]
+                                  for item in qualifications(job["description"])):
+        result["gpa_confirmed"] = True
     if plan:
         result["expected_graduation"] = plan[1]
     return result

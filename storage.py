@@ -43,7 +43,8 @@ def database():
             id INTEGER PRIMARY KEY, payload TEXT NOT NULL, version TEXT NOT NULL, first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', assessment TEXT, stamp TEXT,
             cv_id TEXT, cv_file TEXT, pdf_sha TEXT, score INTEGER NOT NULL DEFAULT 0,
-            attempts INTEGER NOT NULL DEFAULT 0, retry_after TEXT, detail TEXT, mail_id TEXT
+            attempts INTEGER NOT NULL DEFAULT 0, retry_after TEXT, detail TEXT, mail_id TEXT,
+            prepare_requested INTEGER NOT NULL DEFAULT 0
           );
           CREATE TABLE IF NOT EXISTS aliases (
             alias TEXT PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id)
@@ -74,8 +75,10 @@ def database():
             for column in ("company", "checked", "last_error"):
                 if column not in lead_columns:
                     db.execute(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
-            if "recheck" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
-                db.execute("ALTER TABLE jobs ADD COLUMN recheck INTEGER NOT NULL DEFAULT 0")
+            job_columns = {column[1] for column in db.execute("PRAGMA table_info(jobs)")}
+            for column in ("recheck", "prepare_requested"):
+                if column not in job_columns:
+                    db.execute(f"ALTER TABLE jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
             if "kind" not in {column[1] for column in db.execute("PRAGMA table_info(deliveries)")}:
                 db.execute("ALTER TABLE deliveries ADD COLUMN kind TEXT NOT NULL DEFAULT 'match'")
             yield db

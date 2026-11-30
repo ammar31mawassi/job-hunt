@@ -165,8 +165,11 @@ def digest_message(mail, delivery_id, subject):
 
 def digest(picks, mail, delivery_id, *, profile=None, grade_sheets=None):
     role_count = f"{len(picks)} new {'match' if len(picks) == 1 else 'matches'}"
-    msg = digest_message(mail, delivery_id, f"Job Hunt · {role_count} with CVs")
-    text = ["New jobs with CVs", "", "Requirement ratings use your verified evidence."]
+    requested = any(assessment.get("user_requested") for _, _, assessment, _ in picks)
+    heading = "Application packets with CVs" if requested else "New jobs with CVs"
+    subject = heading if requested else f"{role_count} with CVs"
+    msg = digest_message(mail, delivery_id, f"Job Hunt · {subject}")
+    text = [heading, "", "Requirement ratings use your verified evidence."]
     cards, attachments = [], []
     separate_grade_sheet = None
     esc = html.escape
@@ -198,6 +201,14 @@ def digest(picks, mail, delivery_id, *, profile=None, grade_sheets=None):
         if not points:
             text.append("Not stated")
         notes = list(assessment.get("eligibility_notes", []))
+        if assessment.get("user_requested"):
+            requested_notes = ["Application packet prepared at your request."]
+            if assessment["decision"] == "hold":
+                requested_notes.append(assessment["why"])
+                requested_notes.extend(f"Confirm before applying · {gap}" for gap in assessment.get("gaps", []))
+            notes = requested_notes + notes
+        if assessment.get("gpa_confirmed"):
+            report["gpa"].append("The posting's GPA minimum is within your confirmed range.")
         if month := assessment.get("expected_graduation"):
             notes.insert(0, f"CV graduation plan · Expected {date.fromisoformat(month + '-01'):%B %Y}")
         text += ["", "GPA", *report["gpa"], *notes, "", "Final score for job", f"{assessment['score']}/100",
@@ -224,7 +235,7 @@ def digest(picks, mail, delivery_id, *, profile=None, grade_sheets=None):
           <p style="margin-bottom:0;font-size:13px;color:#475569">{attachment_label}</p></section>""")
     msg.set_content("\n".join(text))
     msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
-      <main style="max-width:680px;margin:auto;padding:18px"><h1 style="font-size:28px">New jobs with CVs</h1>
+      <main style="max-width:680px;margin:auto;padding:18px"><h1 style="font-size:28px">{heading}</h1>
       <p style="color:#475569">Requirement ratings use your verified evidence.</p>
       {''.join(cards)}</main></body></html>""", subtype="html")
     if separate_grade_sheet is not None:
@@ -245,6 +256,7 @@ def review_digest(picks, mail, delivery_id):
         location = job["location"] or "Location unavailable"
         date_label = job["posted"][:10] or "Date unavailable"
         details = f"{location} · {date_label} · Job Hunt #{row['id']}"
+        command = f"job-hunt -Prepare {row['id']}"
         reason = assessment["why"]
         score = f"Fit score · {assessment['score']}/100"
         expected = assessment.get("expected_graduation")
@@ -256,6 +268,8 @@ def review_digest(picks, mail, delivery_id):
             else:
                 material_note = "The posting asks for a grade sheet with your application."
         report = job_report(job, assessment)
+        if assessment.get("gpa_confirmed"):
+            report["gpa"].append("The posting's GPA minimum is within your confirmed range.")
         questions = review_questions(assessment)
         text += ["", title, details, job["url"], score, reason, "", "What to confirm"]
         points = []
@@ -270,6 +284,7 @@ def review_digest(picks, mail, delivery_id):
             text.append(plan)
         if material_note:
             text.append(material_note)
+        text += ["", "To request an application packet, run in PowerShell", command]
         experience = "<br>".join(esc(line) for line in report["experience"])
         grades = "<br>".join(esc(line) for line in report["gpa"])
         cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin-bottom:16px">
@@ -279,7 +294,8 @@ def review_digest(picks, mail, delivery_id):
           <p><strong>Years of experience</strong><br>{experience}</p><p><strong>GPA</strong><br>{grades}</p>
           {f'<p>{esc(plan)}</p>' if plan else ''}
           {f'<p>{esc(material_note)}</p>' if material_note else ''}
-          <p><a href="{esc(job['url'], quote=True)}">Open job posting</a></p></section>""")
+          <p><a href="{esc(job['url'], quote=True)}">Open job posting</a></p>
+          <p>To request an application packet, run in PowerShell<br><code>{command}</code></p></section>""")
     msg.set_content("\n".join(text))
     msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
       <main style="max-width:680px;margin:auto;padding:18px"><h1>Jobs for your review</h1><p>{opening}</p>

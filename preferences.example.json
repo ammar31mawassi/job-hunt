@@ -1,6 +1,9 @@
 {
   "max_age_days": 14,
   "minimum_fit": 50,
+  "minimum_review_fit": 45,
+  "confirmed_gpa_floor": null,
+  "professional_experience_years": 0,
   "max_assess_per_tick": 3,
   "max_pdfs_per_tick": 3,
   "mail_batch_size": 5,

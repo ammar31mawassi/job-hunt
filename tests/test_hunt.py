@@ -8,14 +8,16 @@ from unittest.mock import patch
 
 import fitz
 from bs4 import BeautifulSoup
+from fastapi import HTTPException
 from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
                           search_linkedin_snapshot, workday_posting)
 from job_report import job_report
-from pipeline import defer_verification, import_hireme, send_ready, send_review_notices, verify
-from screening import assess, completed_degree_blocker, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
+from pipeline import defer_verification, evaluate_job, import_hireme, send_ready, send_review_notices, verify
+from screening import assess, completed_degree_blocker, confirmed_gpa_clause, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
+from service import prepare
 from storage import company_key, database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
@@ -64,6 +66,40 @@ class ScreeningTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertIsNone(required_tenure(qualifications(body)))
+
+    def test_confirmed_gpa_accepts_inclusive_cutoffs_on_the_100_point_scale(self):
+        for text in ("GPA of 80 or above.", "Minimum GPA: 75/100.", "A GPA of 80.", "ממוצע ציונים של 80 ומעלה"):
+            with self.subTest(text=text):
+                self.assertEqual(confirmed_gpa_clause(text, 80), ("", True))
+        for text in ("GPA above 80", "GPA of 80.5", "Minimum GPA of 3.0 out of 4.0", "GPA of 3.0"):
+            with self.subTest(text=text):
+                self.assertEqual(confirmed_gpa_clause(text, 80), (text, False))
+        compound = "GPA of at least 80 and availability for 3 days per week."
+        self.assertEqual(confirmed_gpa_clause(compound, 80), ("availability for 3 days per week.", True))
+
+    def test_confirmed_gpa_removes_only_the_grade_from_screening(self):
+        job = record("board", "Software Engineering Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Requirements\nKnowledge of Python.\n"
+                     "B.Sc. student in Computer Science with at least 3 semesters remaining and a GPA of 80 or above.", "Haifa")
+        cfg = {"graduation_by_semesters": {"2": "2034-09", "3": "2035-01"}, "minimum_fit": 50,
+               "preferred_tracks": ["General software and systems engineering"], "confirmed_gpa_floor": 80,
+               "professional_experience_years": 0}
+        profile = {"skills": ["Python"], "education": [{"title": "B.Sc.", "detail": "B.Sc. in Computer Science - In progress"}]}
+        base = {"level": "entry", "blocker_ids": [], "uncertain_ids": []}
+        def reviewer(_, payload, schema):
+            self.assertEqual(payload["candidate_professional_years"], 0)
+            self.assertTrue(any("3 semesters" in item["text"] for item in payload["requirements"]))
+            return dict(base, matches=[])
+        def critic(_, payload, schema):
+            return dict(base, rejected_match_ids=[])
+        passed = assess(job, cfg, profile, {"projects": []}, reviewer, critic)
+        self.assertTrue(passed["gpa_confirmed"])
+        self.assertEqual(passed["decision"], "pass")
+        self.assertEqual(passed["expected_graduation"], "2035-01")
+        strict = dict(job, description=job["description"].replace("80 or above", "85 or above"))
+        held = assess(strict, cfg, profile, {"projects": []}, reviewer, critic)
+        self.assertEqual(held["decision"], "hold")
+        self.assertTrue(any("85" in gap for gap in held["gaps"]))
 
     def test_date_geography_and_employer(self):
         job = record("board", "Backend Software Intern", "Violet Labs", "https://example.org/jobs/1",
@@ -498,6 +534,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertIn("Check your transcript against the stated GPA cutoff.", plain)
             self.assertIn(gap, plain)
             self.assertIn("January 2028", plain)
+            self.assertIn(f"job-hunt -Prepare {job_id}", plain)
             self.assertEqual(list(notice.iter_attachments()), [])
             with database() as db:
                 row = db.execute("SELECT status,mail_id FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -550,18 +587,50 @@ class PersistenceTests(unittest.TestCase):
 
     def test_uncertain_review_notice_is_reserved_across_processing_runs(self):
         root = self.add_ready_job()
-        reviewed = {"job": self.job, "result": {"score": 40, "why": "Insufficient evidence for the target track"}}
+        reviewed = {"job": self.job, "result": {"score": 45, "why": "Insufficient evidence for the target track"}}
         with database() as db:
-            db.execute("UPDATE jobs SET status='hold',assessment=?", (json_text(reviewed),))
-        cfg = {"send_email": True, "send_review_email": True, "max_age_days": 14, "mail_batch_size": 5,
+            db.execute("UPDATE jobs SET status='hold',assessment=?,score=44", (json_text(reviewed),))
+        cfg = {"send_email": True, "send_review_email": True, "minimum_review_fit": 45, "max_age_days": 14, "mail_batch_size": 5,
                "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
         with patch("pipeline.STATE", root), patch("pipeline.deliver", side_effect=DeliveryUncertain()) as send:
+            self.assertEqual(send_review_notices(cfg, [], None)["jobs"], 0)
+            send.assert_not_called()
+            with database() as db:
+                db.execute("UPDATE jobs SET score=45")
             self.assertEqual(send_review_notices(cfg, [], None)["status"], "uncertain")
             self.assertEqual(send_review_notices(cfg, [], None)["jobs"], 0)
             send.assert_called_once()
         with database() as db:
             self.assertEqual(db.execute("SELECT status FROM jobs").fetchone()[0], "hold")
             self.assertFalse(is_suppressed(db, self.job))
+
+    def test_prepare_requests_a_recheck_and_retains_holds_without_overriding_rejections(self):
+        self.add_ready_job()
+        cfg = {"max_age_days": 14}
+        with database() as db:
+            job_id = db.execute("SELECT id FROM jobs").fetchone()[0]
+            db.execute("UPDATE jobs SET status='hold'")
+        with patch("service.settings", return_value=(cfg, [])), patch("service.submit", return_value={"run": 12}) as submit:
+            self.assertEqual(prepare(job_id)["status"], "requested")
+            submit.assert_called_once_with("process")
+        with database() as db:
+            row = db.execute("SELECT * FROM jobs").fetchone()
+            self.assertEqual((row["status"], row["prepare_requested"]), ("new", 1))
+        held = {"decision": "hold", "score": 45, "why": "A condition needs review", "gaps": ["An eligibility gap"]}
+        with patch("pipeline.assess", return_value=held):
+            evaluate_job(row, self.job, cfg, [], {}, {}, "current")
+        with database() as db:
+            after = db.execute("SELECT status,assessment FROM jobs").fetchone()
+            self.assertEqual(after["status"], "qualified")
+            result = json.loads(after["assessment"])["result"]
+            self.assertEqual(result["gaps"], ["An eligibility gap"])
+            self.assertTrue(result["user_requested"])
+        hard = dict(self.job, description=self.job["description"] + "\nAt least 2 years of professional work experience.")
+        with database() as db:
+            db.execute("UPDATE jobs SET status='hold',payload=?", (json_text(hard),))
+        with patch("service.settings", return_value=(cfg, [])), self.assertRaises(HTTPException) as error:
+            prepare(job_id)
+        self.assertEqual(error.exception.detail, "Requires prior professional experience")
 
 
 if __name__ == "__main__":

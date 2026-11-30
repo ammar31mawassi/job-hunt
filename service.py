@@ -11,7 +11,8 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException
 
 from pipeline import advance, doctor, recent_job_cutoff, scan, settings, utc_after
-from storage import database, job_keys, json_text, now, role_key, suppress
+from screening import initial_gate
+from storage import database, is_suppressed, job_keys, json_text, now, role_key, suppress
 
 LOG = logging.getLogger("job-hunt")
 LOCK = threading.Lock()
@@ -105,7 +106,8 @@ def status():
         cutoff = recent_job_cutoff()
         queue_counts = dict(db.execute("""SELECT status, count(*) FROM jobs
                                          WHERE status IN ('new','hold','unverified','qualified','cv','ready')
-                                         AND (status='cv' OR last_seen>=?) GROUP BY status""", (cutoff,)))
+                                         AND (status='cv' OR last_seen>=? OR (prepare_requested=1 AND status='new'))
+                                         GROUP BY status""", (cutoff,)))
         active_matches = [dict(row) for row in db.execute("""
             SELECT json_extract(payload,'$.company') AS company, json_extract(payload,'$.title') AS title,
                    score, status
@@ -124,6 +126,7 @@ def status():
         last_sent_by_kind = dict(db.execute("SELECT kind,max(created) FROM deliveries WHERE status='sent' GROUP BY kind"))
         return {"busy": any(not r["finished"] for r in runs.values()), "email_enabled": cfg["send_email"],
                 "review_email_enabled": cfg["send_email"] and cfg["send_review_email"],
+                "minimum_review_fit": cfg["minimum_review_fit"],
                 "review_notices_sent": review_notices_sent, "last_sent_by_kind": last_sent_by_kind,
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,
@@ -147,3 +150,28 @@ def dismiss(job_id: int):
         if not row["mail_id"]:
             db.execute("UPDATE jobs SET status='dismissed' WHERE id=?", (job_id,))
     return {"status": "recorded"}
+
+
+@app.post("/jobs/{job_id}/prepare", dependencies=[Depends(authorize)])
+def prepare(job_id: int):
+    cfg, blocked = settings()
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Unknown Job Hunt number")
+        job = json.loads(row["payload"])
+        result = {"id": job_id, "title": job["title"], "company": job["company"], "url": job["url"]}
+        if row["mail_id"] or row["status"] in {"qualified", "cv", "ready"}:
+            return result | {"status": row["status"]}
+        noticed = db.execute("SELECT 1 FROM review_notices WHERE role=?", (role_key(job),)).fetchone()
+        allowed = row["status"] == "hold" or (row["status"] in {"new", "unverified"} and noticed)
+        if not allowed or is_suppressed(db, job):
+            raise HTTPException(409, row["detail"] or "This job is unavailable for preparation")
+        if reason := initial_gate(job, cfg, blocked):
+            raise HTTPException(409, reason)
+        if not row["prepare_requested"]:
+            db.execute("""UPDATE jobs SET prepare_requested=1,status='new',retry_after=NULL,attempts=0,
+                         detail='Application packet requested' WHERE id=?""", (job_id,))
+    queued = submit("process")
+    return result | {"status": "requested", "run": queued["run"]}

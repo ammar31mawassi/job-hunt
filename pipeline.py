@@ -41,7 +41,7 @@ def recent_job_cutoff():
 def settings():
     cfg = json.loads((ROOT / "preferences.example.json").read_text(encoding="utf-8"))
     cfg.update(json.loads((PRIVATE / "preferences.json").read_text(encoding="utf-8-sig")))
-    for name, lo, hi in (("max_age_days", 1, 60), ("minimum_fit", 0, 100), ("max_assess_per_tick", 1, 10),
+    for name, lo, hi in (("max_age_days", 1, 60), ("minimum_fit", 0, 100), ("minimum_review_fit", 0, 100), ("max_assess_per_tick", 1, 10),
                          ("max_pdfs_per_tick", 1, 8), ("mail_batch_size", 1, 5)):
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
@@ -49,6 +49,11 @@ def settings():
                  "consider_completed_bachelors"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
+    grade = cfg["confirmed_gpa_floor"]
+    if grade is not None and (type(grade) is not int or not 0 <= grade <= 100):
+        raise ValueError("confirmed_gpa_floor must be a whole number from 0 to 100 or null")
+    if type(cfg["professional_experience_years"]) is not int or cfg["professional_experience_years"] != 0:
+        raise ValueError("Job Hunt is configured for candidates with zero professional years")
     plan = cfg["graduation_by_semesters"]
     if not isinstance(plan, dict) or any(not re.fullmatch(r"[1-9]|1[0-2]", count)
             or not isinstance(month, str) or not re.fullmatch(r"20[0-9]{2}-(?:0[1-9]|1[0-2])", month)
@@ -381,7 +386,8 @@ def defer_verification(db, row, error, stamp):
 
 def candidate_rows(db, status, *, limit, fresh=True):
     query = """SELECT * FROM jobs WHERE status=? AND mail_id IS NULL AND (retry_after IS NULL OR retry_after<=?)
-               AND (?=0 OR last_seen>=?) ORDER BY score DESC, first_seen, id LIMIT ?"""
+               AND (?=0 OR last_seen>=? OR (prepare_requested=1 AND status IN ('new','unverified')))
+               ORDER BY prepare_requested DESC, score DESC, first_seen, id LIMIT ?"""
     return db.execute(query, (status, now(), int(fresh), recent_job_cutoff(), limit)).fetchall()
 
 
@@ -389,7 +395,7 @@ def refresh_policy(stamp):
     with database() as db:
         db.execute("""UPDATE jobs SET status='new',assessment=NULL,cv_id=NULL,cv_file=NULL,pdf_sha=NULL,
                      score=0,retry_after=NULL,attempts=0,stamp=?,
-                     recheck=CASE WHEN status IN ('reject','filtered') THEN 1 ELSE recheck END
+                     recheck=CASE WHEN status IN ('hold','reject','filtered') THEN 1 ELSE recheck END
                      WHERE coalesce(stamp,'')!=? AND mail_id IS NULL
                      AND (status IN ('hold','reject','qualified','ready','cv')
                           OR (status='filtered' AND detail='Israel work location is unconfirmed'))""", (stamp, stamp))
@@ -412,7 +418,7 @@ def assess_queue(cfg, blocked, profile, catalog, stamp, web):
         technical = 3 * len(tools(job["description"]).intersection(known_tools))
         technical += len(concepts(job["description"]).intersection(known_concepts))
         value = 23 * entry_title(job["title"]) + 4 * source_priority(job) - 2 * position + min(technical, 20)
-        return -row["recheck"], -value, row["first_seen"], row["id"]
+        return -row["prepare_requested"], -row["recheck"], -value, row["first_seen"], row["id"]
 
     counts = Counter(attempted=0, assessed=0, verification_deferred=0, assessment_errors=0)
     for row in sorted(rows, key=priority) + delayed:
@@ -423,6 +429,8 @@ def assess_queue(cfg, blocked, profile, catalog, stamp, web):
                 continue
         counts["attempted"] += 1
         try:
+            if row["prepare_requested"] and row["last_seen"] < recent_job_cutoff() and job["direct"]:
+                job = dict(job, direct=False)
             job = verify(web, job)
         except PostingClosed:
             with database() as db:
@@ -454,10 +462,18 @@ def evaluate_job(row, job, cfg, blocked, profile, catalog, stamp):
                        lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC))
     status = "qualified" if value["decision"] == "pass" else value["decision"]
     with database() as db:
+        current = db.execute("SELECT status,prepare_requested FROM jobs WHERE id=?", (row["id"],)).fetchone()
+        if current["status"] == "dismissed":
+            return
+        requested = bool(current["prepare_requested"])
+        if requested and status in {"qualified", "hold"}:
+            value["user_requested"] = True
+            status = "qualified"
         # Keep the source snapshot version. The reviewed snapshot is checked again before delivery.
-        db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?,recheck=0
+        db.execute("""UPDATE jobs SET assessment=?,stamp=?,score=?,status=?,attempts=0,retry_after=NULL,detail=?,recheck=0,
+                         last_seen=CASE WHEN prepare_requested=1 AND ?='qualified' THEN ? ELSE last_seen END
                      WHERE id=?""",
-                   (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], row["id"]))
+                   (json_text({"result": value, "job": job}), stamp, value["score"], status, value["why"], status, now(), row["id"]))
 
 
 def cv_status(cfg):
@@ -651,7 +667,7 @@ def send_review_notices(cfg, blocked, web):
         noticed = {row[0] for row in db.execute("SELECT role FROM review_notices")}
         picks = []
         for row in candidate_rows(db, "hold", limit=-1):
-            if not row["assessment"]:
+            if row["score"] < cfg.get("minimum_review_fit", 45) or not row["assessment"]:
                 continue
             audited = json.loads(row["assessment"])
             job = audited["job"]
@@ -684,6 +700,7 @@ def advance():
     profile, catalog = validate_private(CV_ROOT / "private", require_seal=True)
     stamp = hash_text(RATE_VERSION + MODEL + CRITIC + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
                       + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked, cfg["graduation_by_semesters"],
+                                   cfg["confirmed_gpa_floor"], cfg["professional_experience_years"],
                                    cfg["consider_completed_bachelors"], cfg["allow_worldwide_remote"],
                                    cfg["allow_unspecified_remote"]]))
     refresh_policy(stamp)

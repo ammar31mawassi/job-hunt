@@ -23,6 +23,7 @@ The launcher creates ignored `private/preferences.json` in preview mode. Edit it
 job-hunt -Doctor                      # Check model, approved evidence and mail setup
 job-hunt -Scan                        # Queue a search now
 job-hunt -Process                     # Advance the queue now
+job-hunt -Prepare 42                  # Request a CV packet for the job number in a review email
 job-hunt -Status                      # Read a short summary of scans, the queue and email
 (job-hunt -StatusRaw).jobs            # Read detailed decisions, fit, reasons and CV filenames
 (job-hunt -StatusRaw).sources         # Read source counts, failures and cooldowns
@@ -39,7 +40,9 @@ CV files remain in Evidence CV's local `output/`. Applications stay under your c
 
 Set `hireme_alerts` to `true` in the private preferences to include HireMeTech match digests. Job Hunt reads the digest in Gmail, removes tracking from the job links locally, and checks each lead against the full listing or a corroborating employer listing. The digest's fit score is ignored. Leads awaiting a readable posting are retried within the configured age window.
 
-Set `send_review_email` to `true` with email enabled to get a review digest for current postings on hold. The digest includes the fit score, job link, and posting requirements that need your input. Each role gets one review notice. A job that later qualifies can still get its regular match email with a CV.
+Set `send_review_email` to `true` with email enabled to get a review digest for current postings on hold that meet `minimum_review_fit`. The digest includes the fit score, job link, and requirements that need your input. Each role gets one review notice. Run `job-hunt -Prepare` with the job number from the email to request an application packet. Job Hunt rechecks the posting and still flags unresolved requirements in the packet. Open the original posting to submit your application.
+
+Use `confirmed_gpa_floor` in the private preferences to confirm that a minimum GPA at or below that value on a 100-point scale is within your range. Other eligibility conditions still apply. Job Hunt screens for candidates with zero professional experience using `professional_experience_years`.
 
 Keep the latest academic grade sheet at `private/grade-sheet.pdf`. When a posting asks for a transcript, Job Hunt includes it in that match email. When the posting asks for one file, the validated CV comes first and the transcript follows in the same PDF. A missing or unreadable required grade sheet keeps the match in the delivery queue. Replace the local PDF when the university issues an updated copy.
 

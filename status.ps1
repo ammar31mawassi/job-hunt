@@ -77,6 +77,7 @@ function Format-HuntStatus($Snapshot) {
     '{0,-14} {1}' -f 'Email', ($mail -join ' | ')
     $reviewMail = @(
         if ($Snapshot.review_email_enabled) { 'On' } else { 'Paused' }
+        if ($Snapshot.review_email_enabled -and $null -ne $Snapshot.minimum_review_fit) { "Minimum fit $($Snapshot.minimum_review_fit)/100" }
         if ($Snapshot.last_sent_by_kind.review) { 'Last sent ' + (Format-HuntStatusTime $Snapshot.last_sent_by_kind.review) }
         if ($Snapshot.review_notices_sent) { "$($Snapshot.review_notices_sent) jobs emailed for review" }
     )
