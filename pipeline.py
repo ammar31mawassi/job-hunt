@@ -17,6 +17,7 @@ from engine import MODEL, ollama_json
 from extract import CVError, public_url
 from onboarding import validate_private
 
+from application_materials import GradeSheetError, grade_sheet_attachment, transcript_request
 from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, freehire_records, greenhouse_posting,
                           search_linkedin_snapshot, structured, verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
@@ -580,11 +581,16 @@ def eligible_for_delivery(db, row, cfg, blocked, web, seen):
         return None
     try:
         raw = pdf_bytes(row, CV_ROOT / "output")
+        mode = transcript_request(job["description"])
+        grade_sheet = (mode, grade_sheet_attachment(raw, PRIVATE / "grade-sheet.pdf", mode)) if mode else None
+    except GradeSheetError as exc:
+        note_retry(db, row, str(exc))
+        return None
     except (ValueError, KeyError, OSError) as exc:
         note_retry(db, row, f"Before delivery: {type(exc).__name__}")
         return None
     seen.update(keys)
-    return row, job, audited["result"], raw
+    return row, job, audited["result"], raw, grade_sheet
 
 
 def delivery_outcome(message, cfg):
@@ -613,7 +619,8 @@ def send_ready(cfg, blocked, web, *, profile=None):
         if not picks:
             return "no verified new matches"
         delivery_id = uuid.uuid4().hex
-        message = digest(picks, cfg["mail"], delivery_id, profile=profile)
+        grade_sheets = {row["id"]: sheet for row, _, _, _, sheet in picks if sheet is not None}
+        message = digest([pick[:4] for pick in picks], cfg["mail"], delivery_id, profile=profile, grade_sheets=grade_sheets)
         # An interrupted send is visible and cannot be automatically replayed.
         (STATE / f"delivery-{delivery_id}.eml").write_bytes(message.as_bytes())
         db.execute("INSERT INTO deliveries(id, created, status) VALUES (?,?,?)", (delivery_id, now(), "sending"))
@@ -623,7 +630,7 @@ def send_ready(cfg, blocked, web, *, profile=None):
     with database() as db:
         db.execute("UPDATE deliveries SET status=?,message_id=?,detail=? WHERE id=?",
                    (status, message_id, detail, delivery_id))
-        for row, job, _, _ in picks:
+        for row, job, _, _, _ in picks:
             if status == "failed":
                 db.execute("UPDATE jobs SET status='ready',mail_id=NULL WHERE id=?", (row["id"],))
                 note_retry(db, row, "Gmail: " + detail)

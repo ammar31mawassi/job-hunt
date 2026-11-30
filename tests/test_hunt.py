@@ -6,7 +6,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import fitz
 from bs4 import BeautifulSoup
+from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
@@ -17,7 +19,31 @@ from screening import assess, completed_degree_blocker, education_review, initia
 from storage import company_key, database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
+def labeled_pdf(*labels):
+    with fitz.open() as pdf:
+        for label in labels:
+            pdf.new_page().insert_text((72, 72), label)
+        return pdf.tobytes()
+
+
 class ScreeningTests(unittest.TestCase):
+    def test_grade_sheet_is_requested_only_by_application_document_instructions(self):
+        cases = (
+            ("Please include your academic transcript along with your resume in a single PDF file.", "combined"),
+            ("Please attach your CV and grade sheet. Upload both in one PDF.", "combined"),
+            ("The academic transcript must be merged with the CV.", "combined"),
+            ("יש לצרף קורות חיים וגיליון ציונים בקובץ אחד.", "combined"),
+            ("Required application documents:\nCV\nAcademic transcript", "separate"),
+            ("Upload your grade sheet separately from your CV.", "separate"),
+            ("Please upload the grade sheet in one PDF.", "separate"),
+            ("Applicants should have a GPA of at least 85.", None),
+            ("Do not upload a transcript with your application.", None),
+            ("Your academic transcript may be requested at a later stage.", None),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(transcript_request(body), expected)
+
     def test_experience_and_preference(self):
         for body in (
             "Requirements\n1+ years of professional experience",
@@ -482,6 +508,45 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(len(list(send.call_args.args[0].iter_attachments())), 1)
         with database() as db:
             self.assertEqual([row[0] for row in db.execute("SELECT kind FROM deliveries ORDER BY rowid")], ["review", "match"])
+
+    def test_match_waits_for_required_grade_sheet_then_sends_one_pdf_in_order(self):
+        root = self.add_ready_job()
+        cv = labeled_pdf("CV page")
+        (root / "output/resume.pdf").write_bytes(cv)
+        job = dict(self.job, description=self.job["description"] +
+                   "\nPlease attach your resume and academic transcript in a single PDF.")
+        reviewed = {"job": job, "result": {"score": 70}}
+        with database() as db:
+            db.execute("UPDATE jobs SET assessment=?, pdf_sha=?", (json_text(reviewed), hashlib.sha256(cv).hexdigest()))
+        cfg = {"send_email": True, "max_age_days": 14, "mail_batch_size": 5,
+               "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
+        with patch("pipeline.CV_ROOT", root), patch("pipeline.PRIVATE", root), patch("pipeline.STATE", root), \
+                patch("pipeline.deliver", return_value="<fixture@job-hunt.local>") as send:
+            self.assertEqual(send_ready(cfg, [], None), "no verified new matches")
+            send.assert_not_called()
+            with database() as db:
+                row = db.execute("SELECT status,detail FROM jobs").fetchone()
+                self.assertEqual(row["status"], "ready")
+                self.assertIn("Grade sheet required", row["detail"])
+                db.execute("UPDATE jobs SET retry_after=NULL")
+            (root / "grade-sheet.pdf").write_bytes(labeled_pdf("Transcript page 1", "Transcript page 2"))
+            self.assertEqual(send_ready(cfg, [], None), "sent")
+            send.assert_called_once()
+        message = send.call_args.args[0]
+        attachment, = message.iter_attachments()
+        self.assertIn("with-Grade-Sheet.pdf", attachment.get_filename())
+        with fitz.open(stream=attachment.get_payload(decode=True), filetype="pdf") as merged:
+            self.assertEqual([page.get_text().strip() for page in merged],
+                             ["CV page", "Transcript page 1", "Transcript page 2"])
+
+    def test_separate_grade_sheet_is_attached_unchanged(self):
+        cv = labeled_pdf("CV page")
+        grade_sheet = labeled_pdf("Transcript page")
+        picks = [({"id": 1, "cv_file": "resume.pdf"}, self.job, {"score": 70}, cv)]
+        msg = digest(picks, {"sender": "sender@example.com", "recipient": "recipient@example.com"}, "sample",
+                     grade_sheets={1: ("separate", grade_sheet)})
+        attachments = {part.get_filename(): part.get_payload(decode=True) for part in msg.iter_attachments()}
+        self.assertEqual(attachments, {"01-resume.pdf": cv, "Grade-Sheet.pdf": grade_sheet})
 
     def test_uncertain_review_notice_is_reserved_across_processing_runs(self):
         root = self.add_ready_job()

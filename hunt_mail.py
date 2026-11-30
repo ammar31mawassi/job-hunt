@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup
+from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
 from hunt_sources import canonical
 from job_report import job_report, review_questions
@@ -162,17 +163,28 @@ def digest_message(mail, delivery_id, subject):
     return msg
 
 
-def digest(picks, mail, delivery_id, *, profile=None):
+def digest(picks, mail, delivery_id, *, profile=None, grade_sheets=None):
     role_count = f"{len(picks)} new {'match' if len(picks) == 1 else 'matches'}"
     msg = digest_message(mail, delivery_id, f"Job Hunt · {role_count} with CVs")
     text = ["New jobs with CVs", "", "Requirement ratings use your verified evidence."]
-    cards = []
+    cards, attachments = [], []
+    separate_grade_sheet = None
     esc = html.escape
     colors = {"Strong": "#166534", "Weak": "#92400e", "No verified evidence": "#475569"}
     for index, (row, job, assessment, raw) in enumerate(picks, 1):
         title = f"{job['title']} · {job['company']}"
         posted = job["posted"][:10] if job["posted"] else "Date unavailable"
         filename = f"{index:02d}-{row['cv_file']}"
+        mode, grade_sheet = grade_sheets.get(row["id"], (None, None)) if grade_sheets else (None, None)
+        attachment_notes = [f"Attached CV · {filename}"]
+        if mode == "combined":
+            filename = f"{Path(filename).stem}-with-Grade-Sheet.pdf"
+            raw = grade_sheet
+            attachment_notes = [f"Attached CV and grade sheet in one PDF · {filename}"]
+        elif mode == "separate":
+            separate_grade_sheet = grade_sheet
+            attachment_notes.append("Attached grade sheet · Grade-Sheet.pdf")
+        attachments.append((filename, raw))
         report = job_report(job, assessment, profile)
         text += ["", title, f"{job['location']} · {posted}", job["url"], "",
                  "Years of experience", *report["experience"], "", "Requirements"]
@@ -189,12 +201,13 @@ def digest(picks, mail, delivery_id, *, profile=None):
         if month := assessment.get("expected_graduation"):
             notes.insert(0, f"CV graduation plan · Expected {date.fromisoformat(month + '-01'):%B %Y}")
         text += ["", "GPA", *report["gpa"], *notes, "", "Final score for job", f"{assessment['score']}/100",
-                 f"Attached CV · {filename}"]
+                 *attachment_notes]
         experience = "<br>".join(esc(line) for line in report["experience"])
         gpa_label = "<br>".join(esc(line) for line in report["gpa"])
         eligibility = "".join(f"<p style='color:#475569'>{esc(note)}</p>" for note in notes)
         requirements = (f"<ol style='padding-left:24px;line-height:1.5'>{''.join(points)}</ol>"
                         if points else "<p>Not stated</p>")
+        attachment_label = "<br>".join(esc(note) for note in attachment_notes)
         cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin:0 0 16px">
           <h2 style="margin:6px 0;font-size:20px">{esc(title)}</h2>
           <p style="margin:6px 0;color:#475569">{esc(job['location'])} · {esc(posted)}</p>
@@ -208,14 +221,16 @@ def digest(picks, mail, delivery_id, *, profile=None):
           <p style="background:#ecfeff;color:#155e75;border-radius:8px;padding:10px 12px">
             <strong>Final score for job · {assessment['score']}/100</strong></p>
           <p><a style="color:#075985;font-weight:700" href="{esc(job['url'], quote=True)}">Open job posting</a></p>
-          <p style="margin-bottom:0;font-size:13px;color:#475569">Attached CV · {esc(filename)}</p></section>""")
+          <p style="margin-bottom:0;font-size:13px;color:#475569">{attachment_label}</p></section>""")
     msg.set_content("\n".join(text))
     msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
       <main style="max-width:680px;margin:auto;padding:18px"><h1 style="font-size:28px">New jobs with CVs</h1>
       <p style="color:#475569">Requirement ratings use your verified evidence.</p>
       {''.join(cards)}</main></body></html>""", subtype="html")
-    for index, (row, _, _, raw) in enumerate(picks, 1):
-        msg.add_attachment(raw, maintype="application", subtype="pdf", filename=f"{index:02d}-{row['cv_file']}")
+    if separate_grade_sheet is not None:
+        attachments.append(("Grade-Sheet.pdf", separate_grade_sheet))
+    for filename, raw in attachments:
+        msg.add_attachment(raw, maintype="application", subtype="pdf", filename=filename)
     return msg
 
 
@@ -234,6 +249,12 @@ def review_digest(picks, mail, delivery_id):
         score = f"Fit score · {assessment['score']}/100"
         expected = assessment.get("expected_graduation")
         plan = f"Graduation plan · {date.fromisoformat(expected + '-01'):%B %Y}" if expected else ""
+        material_note = ""
+        if mode := transcript_request(job["description"]):
+            if mode == "combined":
+                material_note = "The posting asks for your CV and grade sheet in one PDF."
+            else:
+                material_note = "The posting asks for a grade sheet with your application."
         report = job_report(job, assessment)
         questions = review_questions(assessment)
         text += ["", title, details, job["url"], score, reason, "", "What to confirm"]
@@ -247,6 +268,8 @@ def review_digest(picks, mail, delivery_id):
         text += ["", "Years of experience", *report["experience"], "", "GPA", *report["gpa"]]
         if plan:
             text.append(plan)
+        if material_note:
+            text.append(material_note)
         experience = "<br>".join(esc(line) for line in report["experience"])
         grades = "<br>".join(esc(line) for line in report["gpa"])
         cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin-bottom:16px">
@@ -255,6 +278,7 @@ def review_digest(picks, mail, delivery_id):
           <h3 style="font-size:16px">What to confirm</h3><ol style="padding-left:22px">{''.join(points)}</ol>
           <p><strong>Years of experience</strong><br>{experience}</p><p><strong>GPA</strong><br>{grades}</p>
           {f'<p>{esc(plan)}</p>' if plan else ''}
+          {f'<p>{esc(material_note)}</p>' if material_note else ''}
           <p><a href="{esc(job['url'], quote=True)}">Open job posting</a></p></section>""")
     msg.set_content("\n".join(text))
     msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">

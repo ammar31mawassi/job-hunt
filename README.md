@@ -41,6 +41,8 @@ Set `hireme_alerts` to `true` in the private preferences to include HireMeTech m
 
 Set `send_review_email` to `true` with email enabled to get a review digest for current postings on hold. The digest includes the fit score, job link, and posting requirements that need your input. Each role gets one review notice. A job that later qualifies can still get its regular match email with a CV.
 
+Keep the latest academic grade sheet at `private/grade-sheet.pdf`. When a posting asks for a transcript, Job Hunt includes it in that match email. When the posting asks for one file, the validated CV comes first and the transcript follows in the same PDF. A missing or unreadable required grade sheet keeps the match in the delivery queue. Replace the local PDF when the university issues an updated copy.
+
 The private `graduation_by_semesters` setting maps confirmed semester counts to expected graduation months in `YYYY-MM` form. Approve those months in the in-progress education entry's `expected_graduation_options` in Evidence CV, then reseal the local profile. Build the Evidence CV worker with support for the optional `expected_graduation` request before using this setting. The digest flags completed-bachelor's postings considered under `consider_completed_bachelors` and eligible remote listings whose country the employer should confirm.
 
 ## How jobs reach the inbox
