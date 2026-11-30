@@ -102,7 +102,7 @@ def status():
             jobs.append({k: row[k] for k in ("id", "score", "status", "cv_file", "detail", "retry_after", "last_seen")}
                         | {k: job[k] for k in ("title", "company", "url", "location", "posted", "source")}
                         | {k: verdict[k] for k in ("matches", "gaps", "tracks", "expected_graduation",
-                                                   "eligibility_notes") if k in verdict})
+                                                   "eligibility_notes", "gpa_confirmed", "user_requested") if k in verdict})
         cutoff = recent_job_cutoff()
         queue_counts = dict(db.execute("""SELECT status, count(*) FROM jobs
                                          WHERE status IN ('new','hold','unverified','qualified','cv','ready')
@@ -165,7 +165,8 @@ def prepare(job_id: int):
         if row["mail_id"] or row["status"] in {"qualified", "cv", "ready"}:
             return result | {"status": row["status"]}
         noticed = db.execute("SELECT 1 FROM review_notices WHERE role=?", (role_key(job),)).fetchone()
-        allowed = row["status"] == "hold" or (row["status"] in {"new", "unverified"} and noticed)
+        allowed = row["status"] == "hold" or (row["status"] in {"new", "unverified"} and
+                                             (noticed or row["prepare_requested"]))
         if not allowed or is_suppressed(db, job):
             raise HTTPException(409, row["detail"] or "This job is unavailable for preparation")
         if reason := initial_gate(job, cfg, blocked):

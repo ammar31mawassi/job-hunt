@@ -444,14 +444,18 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
          "evidence": evidence},
         object_schema({"level": {"enum": levels}, "blocker_ids": id_list, "uncertain_ids": id_list,
                        "rejected_match_ids": id_list}))
-    hard_signal = re.compile(r"graduat|completed|have a (?:bachelor|master)|degree|enrol|university|experience|"
+    hard_signal = re.compile(r"graduat|completed|have a (?:bachelor|master)|degree|enrol|university|"
                              r"gpa|citizen|clearance|work authori|availability|(?:days|hours) per week|nationality|"
-                             r"ממוצע|תואר|ניסיון|סטודנט|חובה|אזרחות|סיווג", re.I)
-    blockers = list(dict.fromkeys(rid for rid in analysis["blocker_ids"] + critique["blocker_ids"]
-                                 if rmap[rid]["type"] != "preferred" and hard_signal.search(rmap[rid]["text"])
-                                 and rid not in covered_education and rid not in exact_skill
-                                 and not NO_EXPERIENCE.search(rmap[rid]["text"])))
-    uncertain = list(dict.fromkeys(rid for rid in analysis["uncertain_ids"] + critique["uncertain_ids"]
+                             r"ממוצע|תואר|סטודנט|אזרחות|סיווג", re.I)
+    proposed_blockers = list(dict.fromkeys(analysis["blocker_ids"] + critique["blocker_ids"]))
+    blockers = [rid for rid in proposed_blockers if rmap[rid]["type"] != "preferred"
+                and (hard_signal.search(rmap[rid]["text"]) or required_tenure([rmap[rid]]))
+                and rid not in covered_education and rid not in exact_skill
+                and not NO_EXPERIENCE.search(rmap[rid]["text"])]
+    unconfirmed_practice = [rid for rid in proposed_blockers if rid not in blockers
+                            and re.search(r"\bexperience\b|ני?סיון", rmap[rid]["text"], re.I)
+                            and not NO_EXPERIENCE.search(rmap[rid]["text"])]
+    uncertain = list(dict.fromkeys(rid for rid in analysis["uncertain_ids"] + critique["uncertain_ids"] + unconfirmed_practice
                                   if rmap[rid]["type"] != "preferred" and rid not in exact_skill
                                   and rid not in covered_education))
     # GPA thresholds that remain in the review need confirmation from the candidate.

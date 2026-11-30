@@ -137,6 +137,18 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual(result["decision"], "reject")
         self.assertIn("At least two years remaining until graduation", result["gaps"])
 
+    def test_tool_familiarity_is_a_confirmation_not_professional_tenure(self):
+        condition = "Experience using AI-assisted development tools, such as a coding assistant."
+        job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1",
+                     "Qualifications\nKnowledge of Python.\n" + condition, "Haifa")
+        cfg = {"preferred_tracks": ["General software and systems engineering"], "minimum_fit": 50}
+        profile = {"skills": ["Python"], "education": []}
+        base = {"level": "entry", "blocker_ids": ["R2"], "uncertain_ids": []}
+        result = assess(job, cfg, profile, {"projects": []}, lambda *_: dict(base, matches=[]),
+                        lambda *_: dict(base, rejected_match_ids=[]))
+        self.assertEqual(result["decision"], "hold")
+        self.assertEqual(result["gaps"], [condition])
+
     def test_workday_labels_and_conditional_legal_boilerplate(self):
         body = ("Skills You Bring\nTechnical Skill - SQL\nPhysical Demands\n"
                 "Applicants for these positions may be limited by country of origin where required by law.")
