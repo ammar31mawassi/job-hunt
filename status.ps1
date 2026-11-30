@@ -63,22 +63,24 @@ function Format-HuntStatus($Snapshot) {
     $queue = if ($pending) { $pending -join ' | ' } else { 'No jobs waiting' }
     '{0,-14} {1}' -f 'Queue', $queue
 
-    $held = @(
-        if ($counts.hold) { "$($counts.hold) need a closer review" }
-        if ($counts.unverified) { "$($counts.unverified) postings could not be verified" }
-    )
-    if ($held) { '{0,-14} {1}' -f 'On hold', ($held -join ' | ') }
+    if ($counts.hold) { '{0,-14} {1} jobs need your review' -f 'On hold', $counts.hold }
+    if ($counts.unverified) { '{0,-14} {1} postings could not be verified' -f 'Unverified', $counts.unverified }
 
     $mailMode = if ($Snapshot.email_enabled) { 'On' } else { 'Paused' }
-    $lastSent = $Snapshot.deliveries | Where-Object status -eq 'sent' | Select-Object -First 1
     $lastDelivery = $Snapshot.deliveries | Select-Object -First 1
     $mail = @(
         $mailMode
-        if ($lastSent) { 'Last sent ' + (Format-HuntStatusTime $lastSent.created) }
+        if ($Snapshot.last_sent_by_kind.match) { 'Last sent ' + (Format-HuntStatusTime $Snapshot.last_sent_by_kind.match) }
         elseif (!$history.sent) { 'No matches emailed yet' }
         if ($history.sent) { "$($history.sent) jobs emailed" }
     )
     '{0,-14} {1}' -f 'Email', ($mail -join ' | ')
+    $reviewMail = @(
+        if ($Snapshot.review_email_enabled) { 'On' } else { 'Paused' }
+        if ($Snapshot.last_sent_by_kind.review) { 'Last sent ' + (Format-HuntStatusTime $Snapshot.last_sent_by_kind.review) }
+        if ($Snapshot.review_notices_sent) { "$($Snapshot.review_notices_sent) jobs emailed for review" }
+    )
+    '{0,-14} {1}' -f 'Review emails', ($reviewMail -join ' | ')
 
     if ($lastDelivery.status -eq 'uncertain' -or $history.uncertain) {
         '{0,-14} {1}' -f 'Action needed', 'Check Gmail for an email with unconfirmed delivery.'

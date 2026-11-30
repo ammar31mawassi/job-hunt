@@ -39,6 +39,8 @@ CV files remain in Evidence CV's local `output/`. Applications stay under your c
 
 Set `hireme_alerts` to `true` in the private preferences to include HireMeTech match digests. Job Hunt reads the digest in Gmail, removes tracking from the job links locally, and checks each lead against the full listing or a corroborating employer listing. The digest's fit score is ignored. Leads awaiting a readable posting are retried within the configured age window.
 
+Set `send_review_email` to `true` with email enabled to get a review digest for current postings on hold. The digest includes the fit score, job link, and posting requirements that need your input. Each role gets one review notice. A job that later qualifies can still get its regular match email with a CV.
+
 The private `graduation_by_semesters` setting maps confirmed semester counts to expected graduation months in `YYYY-MM` form. Approve those months in the in-progress education entry's `expected_graduation_options` in Evidence CV, then reseal the local profile. Build the Evidence CV worker with support for the optional `expected_graduation` request before using this setting. The digest flags completed-bachelor's postings considered under `consider_completed_bachelors` and eligible remote listings whose country the employer should confirm.
 
 ## How jobs reach the inbox
@@ -50,7 +52,8 @@ flowchart LR
   Q --> G["Experience, location, recency and employer rules"]
   G --> R["Ollama evidence reviewer"]
   R --> C["Independent Ollama critic"]
-  C --> P["Evidence CV PDF and audit"]
+  C -->|Qualified| P["Evidence CV PDF and audit"]
+  C -->|Held| H["Gmail with requirements to confirm"]
   P --> V["Recheck criteria, posting and PDF hash"]
   V --> E["Gmail with attached CV"]
 ```

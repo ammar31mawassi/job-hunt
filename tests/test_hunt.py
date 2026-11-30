@@ -12,7 +12,7 @@ from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
                           search_linkedin_snapshot, workday_posting)
 from job_report import job_report
-from pipeline import defer_verification, import_hireme, send_ready, verify
+from pipeline import defer_verification, import_hireme, send_ready, send_review_notices, verify
 from screening import assess, completed_degree_blocker, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
 from storage import company_key, database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
@@ -450,6 +450,53 @@ class PersistenceTests(unittest.TestCase):
             send.assert_called_once()
         with database() as db:
             self.assertTrue(is_suppressed(db, self.job))
+
+    def test_review_notice_requests_gpa_once_and_leaves_job_eligible_for_future_match_email(self):
+        root = self.add_ready_job()
+        gap = "B.Sc. student with at least 3 semesters remaining and a GPA of 80 or above."
+        job = dict(self.job, description=self.job["description"] + "\n" + gap)
+        reviewed = {"job": job, "result": {"score": 85, "why": "Entry level or a mandatory condition needs review",
+                                          "gaps": [gap], "expected_graduation": "2028-01"}}
+        with database() as db:
+            job_id = db.execute("SELECT id FROM jobs").fetchone()[0]
+            db.execute("UPDATE jobs SET status='hold',assessment=?,score=85 WHERE id=?", (json_text(reviewed), job_id))
+        cfg = {"send_email": True, "send_review_email": True, "max_age_days": 14, "mail_batch_size": 5,
+               "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
+        with patch("pipeline.CV_ROOT", root), patch("pipeline.STATE", root), patch("pipeline.deliver") as send:
+            send.return_value = "<fixture@job-hunt.local>"
+            self.assertEqual(send_review_notices(cfg, [], None), {"status": "sent", "jobs": 1})
+            self.assertEqual(send_review_notices(cfg, [], None)["jobs"], 0)
+            send.assert_called_once()
+            notice = send.call_args.args[0]
+            plain = notice.get_body(("plain",)).get_content()
+            self.assertIn("Check your transcript against the stated GPA cutoff.", plain)
+            self.assertIn(gap, plain)
+            self.assertIn("January 2028", plain)
+            self.assertEqual(list(notice.iter_attachments()), [])
+            with database() as db:
+                row = db.execute("SELECT status,mail_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+                self.assertEqual(tuple(row), ("hold", None))
+                self.assertFalse(is_suppressed(db, job))
+                db.execute("UPDATE jobs SET status='ready' WHERE id=?", (job_id,))
+            self.assertEqual(send_ready(cfg, [], None), "sent")
+            self.assertEqual(len(list(send.call_args.args[0].iter_attachments())), 1)
+        with database() as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT kind FROM deliveries ORDER BY rowid")], ["review", "match"])
+
+    def test_uncertain_review_notice_is_reserved_across_processing_runs(self):
+        root = self.add_ready_job()
+        reviewed = {"job": self.job, "result": {"score": 40, "why": "Insufficient evidence for the target track"}}
+        with database() as db:
+            db.execute("UPDATE jobs SET status='hold',assessment=?", (json_text(reviewed),))
+        cfg = {"send_email": True, "send_review_email": True, "max_age_days": 14, "mail_batch_size": 5,
+               "mail": {"sender": "sender@example.com", "recipient": "recipient@example.com"}}
+        with patch("pipeline.STATE", root), patch("pipeline.deliver", side_effect=DeliveryUncertain()) as send:
+            self.assertEqual(send_review_notices(cfg, [], None)["status"], "uncertain")
+            self.assertEqual(send_review_notices(cfg, [], None)["jobs"], 0)
+            send.assert_called_once()
+        with database() as db:
+            self.assertEqual(db.execute("SELECT status FROM jobs").fetchone()[0], "hold")
+            self.assertFalse(is_suppressed(db, self.job))
 
 
 if __name__ == "__main__":

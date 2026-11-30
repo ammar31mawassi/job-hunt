@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 from bs4 import BeautifulSoup
 from digest_mail import DeliveryUncertain
 from hunt_sources import canonical
-from job_report import job_report
+from job_report import job_report, review_questions
 from screening import relevant_title, senior_title
 
 HIREME_SENDER = "agent@agent.hiremetech.com"
@@ -153,12 +153,18 @@ def pdf_bytes(row, cv_output):
     return raw
 
 
-def digest(picks, mail, delivery_id, *, profile=None):
+def digest_message(mail, delivery_id, subject):
     msg = EmailMessage()
     msg["From"], msg["To"] = mail["sender"], mail["recipient"]
-    msg["Subject"] = f"Job Hunt · {len(picks)} new {'match' if len(picks) == 1 else 'matches'} with CVs"
+    msg["Subject"] = subject
     msg["Message-ID"] = f"<{delivery_id}@job-hunt.local>"
     msg["Date"] = email.utils.formatdate(localtime=True)
+    return msg
+
+
+def digest(picks, mail, delivery_id, *, profile=None):
+    role_count = f"{len(picks)} new {'match' if len(picks) == 1 else 'matches'}"
+    msg = digest_message(mail, delivery_id, f"Job Hunt · {role_count} with CVs")
     text = ["New jobs with CVs", "", "Requirement ratings use your verified evidence."]
     cards = []
     esc = html.escape
@@ -210,6 +216,50 @@ def digest(picks, mail, delivery_id, *, profile=None):
       {''.join(cards)}</main></body></html>""", subtype="html")
     for index, (row, _, _, raw) in enumerate(picks, 1):
         msg.add_attachment(raw, maintype="application", subtype="pdf", filename=f"{index:02d}-{row['cv_file']}")
+    return msg
+
+
+def review_digest(picks, mail, delivery_id):
+    count = f"{len(picks)} {'job needs' if len(picks) == 1 else 'jobs need'} your review"
+    msg = digest_message(mail, delivery_id, f"Job Hunt · {count}")
+    opening = "Check the requirement or evidence below before deciding whether to pursue the job."
+    text, cards = ["Jobs for your review", "", opening], []
+    esc = html.escape
+    for row, job, assessment in picks:
+        title = f"{job['title']} · {job['company']}"
+        location = job["location"] or "Location unavailable"
+        date_label = job["posted"][:10] or "Date unavailable"
+        details = f"{location} · {date_label} · Job Hunt #{row['id']}"
+        reason = assessment["why"]
+        score = f"Fit score · {assessment['score']}/100"
+        expected = assessment.get("expected_graduation")
+        plan = f"Graduation plan · {date.fromisoformat(expected + '-01'):%B %Y}" if expected else ""
+        report = job_report(job, assessment)
+        questions = review_questions(assessment)
+        text += ["", title, details, job["url"], score, reason, "", "What to confirm"]
+        points = []
+        for number, (question, excerpt) in enumerate(questions, 1):
+            text.append(f"{number}. {question}")
+            if excerpt:
+                text.append(f"   Posting requirement · {excerpt}")
+            detail = f"<br><span style='color:#475569'>{esc(excerpt)}</span>" if excerpt else ""
+            points.append(f"<li style='margin-bottom:8px'>{esc(question)}{detail}</li>")
+        text += ["", "Years of experience", *report["experience"], "", "GPA", *report["gpa"]]
+        if plan:
+            text.append(plan)
+        experience = "<br>".join(esc(line) for line in report["experience"])
+        grades = "<br>".join(esc(line) for line in report["gpa"])
+        cards.append(f"""<section style="border:1px solid #cbd5e1;border-radius:12px;padding:20px;margin-bottom:16px">
+          <h2 style="font-size:20px;margin:0">{esc(title)}</h2>
+          <p style="color:#475569">{esc(details)}</p><p><strong>{esc(score)}</strong><br>{esc(reason)}</p>
+          <h3 style="font-size:16px">What to confirm</h3><ol style="padding-left:22px">{''.join(points)}</ol>
+          <p><strong>Years of experience</strong><br>{experience}</p><p><strong>GPA</strong><br>{grades}</p>
+          {f'<p>{esc(plan)}</p>' if plan else ''}
+          <p><a href="{esc(job['url'], quote=True)}">Open job posting</a></p></section>""")
+    msg.set_content("\n".join(text))
+    msg.add_alternative(f"""<!doctype html><html lang="en"><body style="font-family:Arial,sans-serif;color:#0f172a">
+      <main style="max-width:680px;margin:auto;padding:18px"><h1>Jobs for your review</h1><p>{opening}</p>
+      {''.join(cards)}</main></body></html>""", subtype="html")
     return msg
 
 

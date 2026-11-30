@@ -19,7 +19,7 @@ from onboarding import validate_private
 
 from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, freehire_records, greenhouse_posting,
                           search_linkedin_snapshot, structured, verify_linkedin_snapshot, workday_posting)
-from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes
+from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
                      json_text, now, payload_version, role_key, source_priority, suppress, upsert_job)
@@ -44,7 +44,7 @@ def settings():
                          ("max_pdfs_per_tick", 1, 8), ("mail_batch_size", 1, 5)):
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
-    for name in ("send_email", "linkedin_alerts", "hireme_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
+    for name in ("send_email", "send_review_email", "linkedin_alerts", "hireme_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
                  "consider_completed_bachelors"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
@@ -541,13 +541,7 @@ def queue_cvs(cfg, blocked):
     return count
 
 
-def eligible_for_delivery(db, row, cfg, blocked, web, seen):
-    audited = json.loads(row["assessment"])
-    job = audited["job"]
-    keys = {*job_keys(job), role_key(job)}
-    if seen.intersection(keys) or is_suppressed(db, job):
-        db.execute("UPDATE jobs SET status='duplicate' WHERE id=?", (row["id"],))
-        return None
+def posting_for_delivery(db, row, job, cfg, blocked, web):
     if job["direct"]:
         source = db.execute("SELECT checked, failures FROM sources WHERE id=?", (job["source"],)).fetchone()
         if source and (source["failures"] or source["checked"] > row["last_seen"]):
@@ -565,15 +559,41 @@ def eligible_for_delivery(db, row, cfg, blocked, web, seen):
         if reason:
             db.execute("UPDATE jobs SET status='filtered',detail=? WHERE id=?", (reason, row["id"]))
             return None
-        raw = pdf_bytes(row, CV_ROOT / "output")
+        return job
     except PostingClosed:
         db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
         return None
     except (ValueError, KeyError, OSError, requests.RequestException) as exc:
         note_retry(db, row, f"Before delivery: {type(exc).__name__}")
         return None
+
+
+def eligible_for_delivery(db, row, cfg, blocked, web, seen):
+    audited = json.loads(row["assessment"])
+    job = audited["job"]
+    keys = {*job_keys(job), role_key(job)}
+    if seen.intersection(keys) or is_suppressed(db, job):
+        db.execute("UPDATE jobs SET status='duplicate' WHERE id=?", (row["id"],))
+        return None
+    job = posting_for_delivery(db, row, job, cfg, blocked, web)
+    if job is None:
+        return None
+    try:
+        raw = pdf_bytes(row, CV_ROOT / "output")
+    except (ValueError, KeyError, OSError) as exc:
+        note_retry(db, row, f"Before delivery: {type(exc).__name__}")
+        return None
     seen.update(keys)
     return row, job, audited["result"], raw
+
+
+def delivery_outcome(message, cfg):
+    try:
+        return "sent", None, deliver(message, cfg)
+    except DeliveryUncertain:
+        return "uncertain", "Gmail acceptance is unknown. Check the mailbox for the reserved message.", None
+    except (smtplib.SMTPException, OSError, ValueError, KeyError) as exc:
+        return "failed", type(exc).__name__, None
 
 
 def send_ready(cfg, blocked, web, *, profile=None):
@@ -599,13 +619,7 @@ def send_ready(cfg, blocked, web, *, profile=None):
         db.execute("INSERT INTO deliveries(id, created, status) VALUES (?,?,?)", (delivery_id, now(), "sending"))
         db.executemany("UPDATE jobs SET mail_id=?,status='reserved' WHERE id=?",
                        [(delivery_id, pick[0]["id"]) for pick in picks])
-    status, detail, message_id = "sent", None, None
-    try:
-        message_id = deliver(message, cfg)
-    except DeliveryUncertain:
-        status, detail = "uncertain", "Gmail acceptance is unknown. Check the mailbox for the reserved message."
-    except (smtplib.SMTPException, OSError, ValueError, KeyError) as exc:
-        status, detail = "failed", type(exc).__name__
+    status, detail, message_id = delivery_outcome(message, cfg)
     with database() as db:
         db.execute("UPDATE deliveries SET status=?,message_id=?,detail=? WHERE id=?",
                    (status, message_id, detail, delivery_id))
@@ -617,6 +631,45 @@ def send_ready(cfg, blocked, web, *, profile=None):
             db.execute("UPDATE jobs SET status=? WHERE id=?", (status, row["id"]))
             suppress(db, [*job_keys(job), role_key(job)], "Job Hunt digest " + delivery_id)
     return status
+
+
+def send_review_notices(cfg, blocked, web):
+    if not cfg["send_email"] or not cfg["send_review_email"]:
+        return {"status": "paused", "jobs": 0}
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("""SELECT 1 FROM deliveries WHERE kind='review' AND status='failed' AND created>=?""",
+                      (utc_after(minutes=-15),)).fetchone():
+            return {"status": "waiting to retry", "jobs": 0}
+        noticed = {row[0] for row in db.execute("SELECT role FROM review_notices")}
+        picks = []
+        for row in candidate_rows(db, "hold", limit=-1):
+            if not row["assessment"]:
+                continue
+            audited = json.loads(row["assessment"])
+            job = audited["job"]
+            key = role_key(job)
+            if key in noticed or is_suppressed(db, job):
+                continue
+            job = posting_for_delivery(db, row, job, cfg, blocked, web)
+            if job is not None:
+                picks.append((row, job, audited["result"]))
+                noticed.add(key)
+            if len(picks) >= cfg["mail_batch_size"]:
+                break
+        if not picks:
+            return {"status": "no new review items", "jobs": 0}
+        delivery_id = uuid.uuid4().hex
+        message = review_digest(picks, cfg["mail"], delivery_id)
+        (STATE / f"delivery-{delivery_id}.eml").write_bytes(message.as_bytes())
+        db.execute("INSERT INTO deliveries(id,created,status,kind) VALUES (?,?,'sending','review')", (delivery_id, now()))
+        db.executemany("INSERT INTO review_notices VALUES (?,?)", [(role_key(job), delivery_id) for _, job, _ in picks])
+    status, detail, message_id = delivery_outcome(message, cfg)
+    with database() as db:
+        db.execute("UPDATE deliveries SET status=?,message_id=?,detail=? WHERE id=?", (status, message_id, detail, delivery_id))
+        if status == "failed":
+            db.execute("DELETE FROM review_notices WHERE delivery_id=?", (delivery_id,))
+    return {"status": status, "jobs": len(picks)}
 
 
 def advance():
@@ -632,7 +685,8 @@ def advance():
     sent = send_ready(cfg, blocked, web, profile=profile)
     assessed = assess_queue(cfg, blocked, profile, catalog, stamp, web)
     queued = queue_cvs(cfg, blocked)
-    return {**assessed, "cv_queued": queued, "cv_ready": ready, "email": sent}
+    review_email = send_review_notices(cfg, blocked, web)
+    return {**assessed, "cv_queued": queued, "cv_ready": ready, "email": sent, "review_email": review_email}
 
 
 def doctor():

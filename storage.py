@@ -61,7 +61,11 @@ def database():
             last_error TEXT
           );
           CREATE TABLE IF NOT EXISTS deliveries (
-            id TEXT PRIMARY KEY, created TEXT NOT NULL, status TEXT NOT NULL, message_id TEXT, detail TEXT
+            id TEXT PRIMARY KEY, created TEXT NOT NULL, status TEXT NOT NULL, message_id TEXT, detail TEXT,
+            kind TEXT NOT NULL DEFAULT 'match'
+          );
+          CREATE TABLE IF NOT EXISTS review_notices (
+            role TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES deliveries(id)
           );
           CREATE INDEX IF NOT EXISTS job_queue ON jobs(status, retry_after, last_seen);
         """)
@@ -72,6 +76,8 @@ def database():
                     db.execute(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
             if "recheck" not in {column[1] for column in db.execute("PRAGMA table_info(jobs)")}:
                 db.execute("ALTER TABLE jobs ADD COLUMN recheck INTEGER NOT NULL DEFAULT 0")
+            if "kind" not in {column[1] for column in db.execute("PRAGMA table_info(deliveries)")}:
+                db.execute("ALTER TABLE deliveries ADD COLUMN kind TEXT NOT NULL DEFAULT 'match'")
             yield db
     finally:
         db.close()

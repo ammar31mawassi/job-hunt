@@ -4,7 +4,7 @@ import re
 import unicodedata
 from html import unescape
 
-from screening import ACADEMIC_TIME, DEGREE, IN_PROGRESS, NO_EXPERIENCE, TENURE, qualifications, tools
+from screening import ACADEMIC_TIME, DEGREE, IN_PROGRESS, NO_EXPERIENCE, TENURE, qualifications, remaining_semesters, tools
 
 GPA = re.compile(r"\b(?:gpa|grade[ -]point average|grade average|average grade|academic average)\b|"
                  r"ממוצע (?:ציונים|של\s*\d|\d)|ממוצע\s*(?:≥|>=)", re.I)
@@ -97,3 +97,30 @@ def job_report(job, assessment, profile=None):
         experience = ["Not stated"]
     experience.extend(facts(unquantified))
     return {"experience": experience, "gpa": facts(gpa) or ["Not stated"], "requirements": requirements}
+
+
+def review_questions(assessment):
+    questions = []
+    for gap in dict.fromkeys(assessment.get("gaps", [])):
+        if GPA.search(gap):
+            question = "Check your transcript against the stated GPA cutoff."
+        elif remaining_semesters(gap) is not None:
+            question = "Check whether your remaining semesters fit the posting."
+        elif re.search(r"\bavailability\b|(?:days|hours) per week|זמינות", gap, re.I):
+            question = "Confirm you can work the stated schedule."
+        elif TENURE.search(gap):
+            question = "Confirm what experience the employer accepts."
+        elif tools(gap):
+            question = "Check whether your coursework or projects demonstrate this skill."
+        else:
+            question = "Check whether you meet this requirement."
+        questions.append((question, gap))
+    for note in assessment.get("eligibility_notes", []):
+        questions.append((note, ""))
+    if assessment["why"] == "No usable qualification evidence":
+        questions.append(("Open the posting to check which qualifications are mandatory.", ""))
+    if assessment["why"] == "Insufficient evidence for the target track":
+        questions.append(("Check whether your projects or coursework cover the required skills.", ""))
+    if not questions:
+        questions.append(("Check whether the role accepts applicants with no professional experience and whether you meet its mandatory conditions.", ""))
+    return questions

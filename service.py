@@ -119,7 +119,12 @@ def status():
             AND url GLOB 'https://hiremetech.com/en-il/job/*'
             ORDER BY checked DESC, rowid
         """, (utc_after(days=-cfg["max_age_days"]),))]
+        review_notices_sent = db.execute("""SELECT count(*) FROM review_notices JOIN deliveries
+                                             ON deliveries.id=review_notices.delivery_id WHERE status='sent'""").fetchone()[0]
+        last_sent_by_kind = dict(db.execute("SELECT kind,max(created) FROM deliveries WHERE status='sent' GROUP BY kind"))
         return {"busy": any(not r["finished"] for r in runs.values()), "email_enabled": cfg["send_email"],
+                "review_email_enabled": cfg["send_email"] and cfg["send_review_email"],
+                "review_notices_sent": review_notices_sent, "last_sent_by_kind": last_sent_by_kind,
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,
                 "queue_counts": queue_counts, "active_matches": active_matches,
