@@ -14,12 +14,36 @@ from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
+from application_materials import SEPARATE, transcript_details
 from extract import job_objects, public_url
+from screening import normalized, qualifications, tools
 
 AGENT = "JobHunt/1.0 (personal job alerts)"
 FREEHIRE_JOBS = "https://freehire.me/api/v1/jobs"
 MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il",
            "hiremetech.com", "www.hiremetech.com"}
+HIREME_HOSTS = {"hiremetech.com", "www.hiremetech.com"}
+GREENHOUSE_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io", "www.catonetworks.com", "catonetworks.com"}
+POSTING_CLOSED = re.compile(r"\b(?:this (?:job|role|position|posting) (?:is|has) (?:no longer (?:available|open|accepting applications)|"
+                            r"closed|expired|been filled)|(?:this job|application) is no longer accepting applications|"
+                            r"applications? for this (?:job|role) (?:is|are) no longer (?:open|accepted)|"
+                            r"position has been filled)\b|המשרה אינה זמינה|משרה זו נסגרה", re.I)
+PREVIEW_MARKER = re.compile(r"(?im)^\s*(?:view|read|see) (?:the )?full (?:job (?:description|posting)|posting|description)"
+                            r"\s*[.→>]*\s*$|(?:\.{3}|…)\s*\Z")
+RELATED_HEADING = re.compile(r"^(?:(?:similar|related|recommended|other|more) (?:jobs|positions|roles|openings|opportunities)|"
+                             r"משרות (?:נוספות|דומות)(?: .*)?|עוד משרות(?: מ.+)?)\s*[:.]?\s*$", re.I)
+QUALIFICATION_WORDS = re.compile(r"\b(?:experience (?:with|in|using|of)|(?:no|zero) (?:prior |professional )?experience|"
+                                 r"knowledge of|familiar(?:ity)? with|understanding of|proficien\w* in|"
+                                 r"currently pursuing|degree in|gpa|you (?:have|bring|must|need)|must have|required)\b|"
+                                 r"ידע ב|היכרות עם|ניסיון ב|סטודנט|ממוצע ציונים", re.I)
+
+
+class PostingClosed(ValueError):
+    pass
+
+
+class PostingIncomplete(ValueError):
+    pass
 
 
 def canonical(url):
@@ -129,6 +153,105 @@ def description(value):
     return "\n".join(line.strip() for line in soup.get_text().splitlines() if line.strip())[:58000]
 
 
+def posting_criteria(body):
+    for item in qualifications(body, minimum_length=2):
+        text = item["text"]
+        words = normalized(text).split()
+        if (not words or re.fullmatch(r"(?:required|relevant|preferred|min(?:imum)?)[ -]+experience|"
+                                     r"experience|qualifications?|requirements?|ניסיון|דרישות", text, re.I)
+                or re.search(r"not (?:stated|listed|available|provided)|view (?:the )?full (?:job|posting)|read more", text, re.I)):
+            continue
+        if ((item["type"] != "unspecified" and (len(words) >= 3 or tools(text))) or
+                QUALIFICATION_WORDS.search(text)):
+            yield item
+
+
+def ensure_complete(job):
+    hosts = {urlsplit(job[url]).hostname for url in ("listing_url", "url") if job.get(url)}
+    if hosts & HIREME_HOSTS:
+        raise PostingIncomplete("HireMe preview needs the full employer posting")
+    text = job["description"]
+    if POSTING_CLOSED.search(text):
+        raise PostingClosed("Posting is closed")
+    if len(text) < 300 or PREVIEW_MARKER.search(text) or not any(posting_criteria(text)):
+        raise PostingIncomplete("Incomplete posting: full qualifications could not be verified")
+    return job
+
+
+def visible_posting(page, title, *, host=""):
+    identity = normalized(title)
+    headings = [node for node in page.select("h1") if normalized(node.get_text(" ", strip=True)) == identity]
+    if not headings:
+        headings = [node for node in page.select("h2.comeet-position-name")
+                    if normalized(node.get_text(" ", strip=True)) == identity]
+    if len(headings) != 1:
+        return ""
+    heading = headings[0]
+    for container in heading.parents:
+        if heading.name == "h2":
+            # Some employer sites expose the Comeet body through a narrow embedded job widget.
+            titles = container.select("h2.comeet-position-name")
+            if len(titles) != 1 or container.name in {"body", "html", "[document]"}:
+                break
+            body = container.select(".comeet-position-info")
+            if len(body) == 1:
+                return description(body[0])
+            continue
+        if not (container.name in {"main", "article"} or container.get("role") == "main" or
+                "JobPosting" in container.get("itemtype", "")):
+            continue
+        scoped = BeautifulSoup(str(container), "html.parser")
+        for node in scoped.select("nav, aside, footer, input, textarea, select, button, [hidden], [aria-hidden=true], [role=navigation], "
+                                  ".related-jobs, .similar-jobs, .recommended-jobs, [itemtype*='JobPosting'] [itemtype*='JobPosting']"):
+            if node.parent is not None:
+                node.decompose()
+        if len(scoped.select("h1")) != 1:
+            continue
+        sections = scoped.select("section[class*='job-content-section-module']") if host == "www.drushim.co.il" else []
+        lines = description("\n".join(str(section) for section in sections) if sections else scoped).splitlines()
+        end = next((i for i, line in enumerate(lines) if RELATED_HEADING.fullmatch(line)), len(lines))
+        body = "\n".join(lines[:end])
+        if any(posting_criteria(body)) or POSTING_CLOSED.search(body):
+            return body
+    return ""
+
+
+def reconcile_posting_text(structured_text, visible):
+    primary = description(structured_text)
+    if POSTING_CLOSED.search(visible):
+        raise PostingClosed("Visible posting says the application has closed")
+    if not visible:
+        return primary
+    if not primary or (PREVIEW_MARKER.search(primary) and any(posting_criteria(visible))):
+        return visible
+    # Compare exact posting criteria, not total word count or boilerplate.
+    known = {normalized(item["text"]): item["type"] for item in posting_criteria(primary)}
+    missing = {}
+    for item in posting_criteria(visible):
+        key = normalized(item["text"])
+        before = known.get(key)
+        current = item["type"]
+        if {before, current} == {"required", "preferred"}:
+            raise PostingIncomplete("Posting sources disagree on whether a qualification is mandatory")
+        if before is None or (before == "unspecified" and current != before):
+            missing[key] = item
+    # Unlabelled qualifications must stay outside any required or preferred section.
+    sections = [item["text"] for item in missing.values() if item["type"] == "unspecified"] + [primary]
+    for label, kind in (("Requirements", "required"), ("Preferred qualifications", "preferred")):
+        lines = [item["text"] for item in missing.values() if item["type"] == kind]
+        if lines:
+            sections.append("\n".join([label, *lines]))
+    explicit = transcript_details(visible)
+    saved = transcript_details(primary)
+    if explicit and saved and explicit[0] != saved[0]:
+        separate = explicit if explicit[0] == "separate" else saved
+        if SEPARATE.search(separate[1]):
+            raise PostingIncomplete("Posting sources disagree on the grade-sheet format")
+    if explicit and (not saved or (explicit[0] == "combined" and saved[0] != "combined")):
+        sections.append("How to apply\n" + explicit[1])
+    return "\n".join(sections)
+
+
 def greenhouse_description(value):
     value = str(value or "")
     # The public API may entity-encode the whole HTML description.
@@ -151,12 +274,10 @@ def record(source, title, company, url, text, location="", posted="", *, direct=
 
 
 def page_fallback(page, final, source, expected):
-    title = page.select_one("h1")
-    if not title:
-        raise ValueError("Page has no unique posting title")
-    title = title.get_text(" ", strip=True)
-    headings = page.select("main h2, main h3, main h4")
     if urlsplit(final).hostname == "jobs.goozali.com":
+        title = page.select_one("h1")
+        if not title:
+            raise ValueError("Page has no unique posting title")
         meta = page.select_one('meta[property="og:description"]')
         parts = meta.get("content", "").split(" · ", 2) if meta else []
         sections = [heading.parent for heading in page.select("h2")
@@ -165,20 +286,18 @@ def page_fallback(page, final, source, expected):
         if len(parts) < 3 or not sections or not apply:
             raise ValueError("Goozali listing has no live application section")
         target = employer_link([apply], final)
-        return record(source, title, parts[0], target, "\n".join(str(node) for node in sections),
+        return record(source, title.get_text(" ", strip=True), parts[0], target, "\n".join(str(node) for node in sections),
                       parts[1], listing_url=final)
     if expected is None:
         raise ValueError("Page has no unique structured job posting")
-    main = page.select_one("main")
-    if main is None or not any(re.search(r"requirements|qualification|what (?:you|we)|דרישות",
-                                         h.get_text(" ", strip=True), re.I) for h in headings):
-        raise ValueError("Live page has no full requirement section")
+    title = expected["title"]
+    body = visible_posting(page, title, host=urlsplit(final).hostname)
+    if not body:
+        raise PostingIncomplete("Live page has no usable job-specific qualification section")
     company = page.select_one('meta[property="og:site_name"]')
     company = company.get("content") if company else expected["company"]
-    body = description(main)
-    if re.search(r"(?:this (?:job|position)|applications? for this (?:job|role)) (?:is|are) no longer "
-                 r"(?:open|available|accepted)|position has been filled|המשרה אינה זמינה", body, re.I):
-        raise ValueError("Live application has closed")
+    if POSTING_CLOSED.search(body):
+        raise PostingClosed("Live application has closed")
     return record(source, title, company, final, body, expected["location"], expected["posted"], listing_url=final)
 
 
@@ -217,15 +336,25 @@ def workday_posting(web, job):
                   listing_url=job["listing_url"], expires=job["expires"])
 
 
-class PostingClosed(ValueError):
-    pass
+def greenhouse_identity(url):
+    parsed = urlsplit(url)
+    if parsed.hostname in {"catonetworks.com", "www.catonetworks.com"}:
+        match = re.fullmatch(r"/careers/careers-post/([0-9]+)/?", parsed.path)
+        if not match or any(v != match[1] for k, v in parse_qsl(parsed.query) if k == "gh_jid"):
+            return None
+        return "catonetworks", match[1]
+    if parsed.hostname in GREENHOUSE_HOSTS:
+        match = re.fullmatch(r"/([a-z0-9_-]+)/jobs/([0-9]+)/?", parsed.path, re.I)
+        if match:
+            return match.groups()
+    return None
 
 
 def greenhouse_posting(web, job):
-    match = re.fullmatch(r"/([a-z0-9_-]+)/jobs/([0-9]+)/?", urlsplit(job["url"]).path, re.I)
-    if not match:
+    identity = greenhouse_identity(job["url"])
+    if identity is None:
         raise ValueError("Unrecognized Greenhouse posting path")
-    board, job_id = match.groups()
+    board, job_id = identity
     try:
         item = web.json(f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs/{job_id}")
     except requests.HTTPError as exc:
@@ -263,8 +392,12 @@ def comeet_posting(page, final, source):
 
 
 def structured(web, source, url, *, expected=None):
+    if urlsplit(url).hostname in HIREME_HOSTS:
+        raise PostingIncomplete("HireMe preview needs the full employer posting")
     page, final = web.html(url)
     parsed = urlsplit(final)
+    if parsed.hostname in HIREME_HOSTS:
+        raise PostingIncomplete("HireMe preview needs the full employer posting")
     if parsed.hostname in {"comeet.com", "comeet.co", "www.comeet.com", "www.comeet.co"} and parsed.path.startswith("/jobs/"):
         return comeet_posting(page, final, source)
     postings = []
@@ -304,8 +437,9 @@ def structured(web, source, url, *, expected=None):
         links = [link for link in page.select("a[href]") if re.search(
             r"^\s*(?:apply\b|הגשת מועמדות)", link.get_text(" ", strip=True), re.I)]
         target = employer_link(links, final)
-    # Keep the structured listing as the source of the description and expiry.
-    return record(source, item.get("title"), organisation.get("name"), target, item.get("description"),
+    title = item.get("title")
+    body = reconcile_posting_text(item.get("description"), visible_posting(page, title or "", host=host))
+    return record(source, title, organisation.get("name"), target, body,
                   ", ".join(str(s) for s in dict.fromkeys(s for s in locality if s)), item.get("datePosted"),
                   direct=host not in MIRRORS, listing_url=final, expires=item.get("validThrough"))
 
@@ -468,7 +602,7 @@ def linkedin_snapshot(item, alert_url):
     job = record("linkedin-alerts", item.get("title"), item.get("company"), lookup,
                  item.get("description"), ", ".join(locations), posted.isoformat(), listing_url=lookup,
                  expires=item.get("application_deadline"))
-    return dict(job, url=alert_url)
+    return ensure_complete(dict(job, url=alert_url))
 
 
 def search_linkedin_snapshot(web, url, title, company):

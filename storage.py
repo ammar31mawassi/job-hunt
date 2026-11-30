@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from hunt_sources import canonical
+from hunt_sources import canonical, greenhouse_identity
 from screening import normalized
 
 ROOT = Path(__file__).resolve().parent
@@ -92,6 +92,8 @@ def company_key(company):
         return "amazon"
     if key == "riverside fm":
         return "riverside"
+    if key in {"samsung electronics", "samsung research and development center israel"}:
+        return "samsung electronics"
     return key
 
 
@@ -100,10 +102,8 @@ def job_url_keys(url):
     keys = ["url:" + p.netloc + p.path + ("?" + p.query if p.query else "")]
     if p.hostname == "www.drushim.co.il":
         keys.append("drushim:" + p.path.split("/")[2])
-    if p.hostname and p.hostname.endswith("greenhouse.io"):
-        match = re.search(r"/jobs/(\d+)", p.path)
-        if match:
-            keys.append("greenhouse:" + match[1])
+    if identity := greenhouse_identity(p.geturl()):
+        keys.append("greenhouse:" + identity[1])
     if p.hostname and (p.hostname.endswith("myworkdayjobs.com") or "nvidia" in p.hostname):
         match = re.search(r"(?:^|[_-])((?:J?R)?\d{5,})$", p.path.rsplit("/", 1)[-1], re.I)
         if match:

@@ -18,8 +18,9 @@ from extract import CVError, public_url
 from onboarding import validate_private
 
 from application_materials import GradeSheetError, grade_sheet_attachment, transcript_request
-from hunt_sources import (PostingClosed, Web, fetch_sources, firecrawl_hits, freehire_records, greenhouse_posting,
-                          search_linkedin_snapshot, structured, verify_linkedin_snapshot, workday_posting)
+from hunt_sources import (GREENHOUSE_HOSTS, PostingClosed, PostingIncomplete, Web, ensure_complete, fetch_sources,
+                          firecrawl_hits, freehire_records, greenhouse_posting, search_linkedin_snapshot, structured,
+                          verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
 from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
@@ -27,7 +28,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-30.1"
+RATE_VERSION = "2026-11-30.2"
 
 
 def utc_after(**kwargs):
@@ -166,7 +167,7 @@ def search_alert_employer(web, lead, key):
         try:
             job = structured(web, "linkedin-alerts", url)
             if job["direct"] and role_key(job) == key:
-                matches[job["url"]] = job
+                matches[job["url"]] = ensure_complete(job)
         except (ValueError, TypeError, KeyError, requests.RequestException):
             continue
     return next(iter(matches.values())) if len(matches) == 1 else None
@@ -174,17 +175,7 @@ def search_alert_employer(web, lead, key):
 
 def read_hireme_posting(web, lead, candidates):
     key = role_key(lead)
-    try:
-        job = structured(web, "hireme-alerts", lead["url"])
-        if role_key(job) == key and len(job["description"]) >= 300:
-            return job, None
-        reason = "HireMe page did not contain a matching full posting"
-    except PostingClosed:
-        return None, "HireMe reports the posting closed"
-    except requests.HTTPError as exc:
-        reason = f"HireMe page returned HTTP {exc.response.status_code}"
-    except (ValueError, TypeError, KeyError, requests.RequestException):
-        reason = "HireMe page did not expose a full posting"
+    reason = "HireMe preview needs the full employer posting"
 
     try:
         query = f'{lead["title"]} {lead["company"]}'
@@ -195,9 +186,7 @@ def read_hireme_posting(web, lead, candidates):
     match = unique_alert_posting(candidates)
     if match:
         try:
-            job = verify(web, dict(match, source="hireme-alerts", direct=False))
-            if len(job["description"]) >= 300:
-                return job, None
+            return verify(web, dict(match, source="hireme-alerts", direct=False)), None
         except (ValueError, TypeError, KeyError, requests.RequestException):
             pass
     if os.getenv("FIRECRAWL_API_KEY") and (job := search_alert_employer(web, lead, key)):
@@ -323,7 +312,7 @@ def verify(web, job):
     if job["direct"]:
         # These jobs were already returned by the employer's active postings API in the latest scan.
         public_url(job["url"])
-        return job
+        return ensure_complete(job)
     url = job["listing_url"] or job["url"]
     fresh = None
     host = urlsplit(job["url"]).hostname or ""
@@ -332,7 +321,7 @@ def verify(web, job):
         fresh = verify_linkedin_snapshot(web, job)
     elif host.endswith(".myworkdayjobs.com"):
         adapter = workday_posting
-    elif host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+    elif host in GREENHOUSE_HOSTS:
         adapter = greenhouse_posting
     if adapter:
         try:
@@ -353,12 +342,14 @@ def verify(web, job):
         raise ValueError("Live posting title changed")
     if role_key(fresh) != role_key(job):
         raise ValueError("Live posting employer changed")
+    if normalized(job["company"]) != normalized(fresh["company"]) or job.get("source_company"):
+        fresh["source_company"] = job.get("source_company", job["company"])
     if not fresh["location"]:
         fresh["location"] = job["location"]
     if not fresh["posted"]:
         fresh["posted"] = job["posted"]
     public_url(fresh["url"])
-    return dict(fresh, direct=False)
+    return ensure_complete(dict(fresh, direct=False))
 
 
 def note_retry(db, row, detail):
@@ -372,11 +363,15 @@ def defer_verification(db, row, error, stamp):
     # Give stable extraction failures less queue time than newly discovered jobs.
     if isinstance(error, requests.HTTPError):
         detail = f"Posting verification: HTTP {error.response.status_code}"
-    elif type(error) is ValueError:
+    elif isinstance(error, ValueError):
         detail = f"Posting verification: {str(error)[:150]}"
     else:
         detail = f"Posting verification: {type(error).__name__}"
-    if row["attempts"] >= 2:
+    if isinstance(error, PostingIncomplete):
+        db.execute("""UPDATE jobs SET status='unverified',attempts=attempts+1,retry_after=?,detail=?,stamp=?,
+                     assessment=NULL,score=0,cv_id=NULL,cv_file=NULL,pdf_sha=NULL WHERE id=?""",
+                   (utc_after(hours=24), detail, stamp, row["id"]))
+    elif row["attempts"] >= 2:
         db.execute("""UPDATE jobs SET status='unverified',attempts=attempts+1,retry_after=?,detail=?,stamp=?
                      WHERE id=?""", (utc_after(hours=24), detail, stamp, row["id"]))
     else:
@@ -534,6 +529,14 @@ def queue_cvs(cfg, blocked):
             if is_suppressed(db, job) or initial_gate(job, cfg, blocked):
                 db.execute("UPDATE jobs SET status='filtered' WHERE id=?", (row["id"],))
                 continue
+            try:
+                ensure_complete(job)
+            except PostingIncomplete as exc:
+                defer_verification(db, row, exc, row["stamp"])
+                continue
+            except PostingClosed:
+                db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
+                continue
         try:
             if len(job["description"]) < 350:
                 raise ValueError("Description too short for Evidence CV")
@@ -572,6 +575,7 @@ def posting_for_delivery(db, row, job, cfg, blocked, web):
                            (row["id"],))
                 return None
             job = fresh
+        ensure_complete(job)
         reason = initial_gate(job, cfg, blocked)
         if reason:
             db.execute("UPDATE jobs SET status='filtered',detail=? WHERE id=?", (reason, row["id"]))
@@ -579,6 +583,9 @@ def posting_for_delivery(db, row, job, cfg, blocked, web):
         return job
     except PostingClosed:
         db.execute("UPDATE jobs SET status='filtered',detail='Application closed' WHERE id=?", (row["id"],))
+        return None
+    except PostingIncomplete as exc:
+        defer_verification(db, row, exc, row["stamp"])
         return None
     except (ValueError, KeyError, OSError, requests.RequestException) as exc:
         note_retry(db, row, f"Before delivery: {type(exc).__name__}")

@@ -76,3 +76,4 @@ docker compose exec -T hunter python -m unittest discover -s tests -v
 ```
 
 The [research notes](docs/research.md) compare the upstream repositories, their operational tradeoffs and the parts that influenced this workflow.
+The [local reader research](docs/reader-research.md) explains how Job Hunt checks structured data against the visible posting and handles incomplete listings.

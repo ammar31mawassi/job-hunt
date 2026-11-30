@@ -31,7 +31,7 @@ class GradeSheetError(ValueError):
     pass
 
 
-def transcript_request(description):
+def transcript_details(description):
     parts = [part.strip() for part in re.split(r"\n+|(?<=[!?;])\s+|(?<=\.)\s+(?=[A-Zא-ת])", description)
              if part.strip()]
     separate = None
@@ -48,11 +48,16 @@ def transcript_request(description):
         following = parts[index + 1] if index + 1 < len(parts) else ""
         if not SEPARATE.search(context) and CV.search(context):
             if SINGLE.search(context) or COMBINE.search(context):
-                return "combined"
+                return "combined", context
             if PAIR.search(following) and not SEPARATE.search(following) and (SINGLE.search(following) or COMBINE.search(following)):
-                return "combined"
-        separate = "separate"
+                return "combined", context + " " + following
+        separate = "separate", context
     return separate
+
+
+def transcript_request(description):
+    details = transcript_details(description)
+    return details[0] if details else None
 
 
 def grade_sheet_attachment(cv, path, mode):

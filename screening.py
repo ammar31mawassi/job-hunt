@@ -39,8 +39,9 @@ TENURE = re.compile(
     r"|ניסיון\s+(?:תעסוקתי|מקצועי|בתעשייה|מסחרי|בתפקיד דומה|קודם)", re.I)
 ACADEMIC_TIME = re.compile(r"graduat|until (?:your )?degree|remaining|left to (?:complete|study)|academic year|years? (?:of study|into (?:your|the) degree)|student for|יתרת|לסיום|שנת לימוד", re.I)
 REQ = re.compile(r"\b(?:qualifications?|requirements?)\b|what (?:you(?:'ll| will) need|we(?:'re| are) looking for)|"
+                 r"what you(?:'ll| will)? bring|what will make you stand out|about you|who you are|must[ -]haves?|"
                  r"skills (?:you bring|required|preferred)|preferred skills|(?:your|ideal) profile|"
-                 r"כישורים|דרישות|מה צריך|מה נדרש", re.I)
+                 r"כישורים|דרישות(?: התפקיד| המשרה)?|מה צריך|מה נדרש|מה אנחנו מחפשים", re.I)
 END = re.compile(r"^(?:responsibilities|benefits|about (?:us|the team)|what we offer|equal opportunity|"
                  r"additional compensation|interview integrity|all qualified applicants|how to apply|physical demands|"
                  r"תיאור התפקיד|תחומי אחריות|על החברה|מה אנחנו מציעים)\b", re.I)
@@ -210,8 +211,9 @@ def initial_gate(job, cfg, aliases, *, now=None):
         return "Posting is older than the configured window"
     if expiry and expiry < today:
         return "Application deadline passed"
+    employers = [f" {normalized(job[key])} " for key in ("company", "source_company") if job.get(key)]
     for alias in aliases:
-        if alias and f" {alias} " in f" {normalized(job['company'])} ":
+        if alias and any(f" {alias} " in employer for employer in employers):
             return "Employer excluded"
     if senior_title(title) or SENIOR_BODY.search(body):
         return "Senior or management title"

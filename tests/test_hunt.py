@@ -12,8 +12,9 @@ from fastapi import HTTPException
 from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
 from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
-from hunt_sources import (PostingClosed, Web, canonical, comeet_posting, description, greenhouse_posting, record,
-                          search_linkedin_snapshot, workday_posting)
+from hunt_sources import (PostingClosed, PostingIncomplete, Web, canonical, comeet_posting, description,
+                          greenhouse_posting, reconcile_posting_text, record, search_linkedin_snapshot,
+                          structured, workday_posting)
 from job_report import job_report
 from pipeline import defer_verification, evaluate_job, import_hireme, send_ready, send_review_notices, verify
 from screening import assess, completed_degree_blocker, confirmed_gpa_clause, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
@@ -245,6 +246,113 @@ class ScreeningTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def test_structured_reader_preserves_visible_eligibility_and_grade_sheet_instructions(self):
+        url = "https://example.org/careers/software-intern"
+        body = "We build software and help new engineers learn from the team. " * 8
+        schema = {"@type": "JobPosting", "title": "Software Intern", "description": body,
+                  "hiringOrganization": {"name": "Violet Labs"},
+                  "jobLocation": {"address": {"addressLocality": "Haifa", "addressCountry": "IL"}}}
+        page = BeautifulSoup(f"""
+            <script type="application/ld+json">{json.dumps(schema)}</script>
+            <main><h1>Software Intern</h1><p>{body}</p><h2>What you'll bring</h2>
+            <ul><li>A GPA of at least 90 from your university.</li><li>Currently pursuing an MSc degree.</li></ul>
+            <h2>How to apply</h2><form><p>Attach your CV and grade sheet in one PDF.</p><input type="file"></form>
+            <aside><h2>Requirements</h2><p>Ten years of professional experience in this unrelated role.</p></aside>
+            <h2>Similar jobs</h2><h3>Requirements</h3><p>Ten years of professional experience in a different role.</p>
+            </main>""", "html.parser")
+        with patch("hunt_sources.Web.html", return_value=(page, url)) as fetch, patch("pipeline.public_url"):
+            job = structured(Web(), "board", url)
+            verify(Web(), job)
+            fetch.assert_called_once_with(url)
+        self.assertIn("GPA of at least 90", job["description"])
+        self.assertIn("Currently pursuing an MSc degree", job["description"])
+        self.assertEqual(transcript_request(job["description"]), "combined")
+        self.assertNotIn("Ten years", job["description"])
+
+    def test_conflicting_grade_sheet_directions_are_not_silently_merged(self):
+        primary = "Requirements\nExperience with Python and Linux.\nPlease attach CV and grade sheet in one PDF."
+        visible = "Requirements\nExperience with Python and Linux.\nUpload your grade sheet separately from your CV."
+        with self.assertRaises(PostingIncomplete):
+            reconcile_posting_text(primary, visible)
+
+    def test_second_read_classifies_shared_criteria_and_preserves_unlabelled_facts(self):
+        clause = "Knowledge of Python for testing."
+        visible = f"GPA of 85 or higher.\nRequirements\n{clause}"
+        result = reconcile_posting_text(clause, visible)
+        items = qualifications(result)
+        self.assertTrue(any(item["text"] == "GPA of 85 or higher." and item["type"] == "unspecified" for item in items))
+        self.assertTrue(any(item["text"] == clause and item["type"] == "required" for item in items))
+        with self.assertRaises(PostingIncomplete):
+            reconcile_posting_text(f"Preferred qualifications\n{clause}", visible)
+
+    def test_employer_page_fallback_reads_exact_embedded_comeet_job(self):
+        url = "https://example.org/careers/software-intern"
+        job = record("board", "Software Intern", "Violet Labs", url, "")
+        page = BeautifulSoup("""
+            <h1>Violet Labs Careers</h1>
+            <div><h2 class="comeet-position-name">Software Intern</h2>
+            <div class="comeet-position-info"><h4>Requirements</h4><p>Knowledge of Python.</p></div></div>
+            <div><h2 class="comeet-position-name">Another position</h2>
+            <div class="comeet-position-info"><h4>Requirements</h4><p>GPA 99 required.</p></div></div>
+        """, "html.parser")
+        with patch("hunt_sources.Web.html", return_value=(page, url)):
+            current = structured(Web(), "board", url, expected=job)
+        self.assertEqual(current["description"], "Requirements\nKnowledge of Python.")
+
+    def test_drushim_job_content_preserves_visible_hebrew_requirements(self):
+        url = "https://www.drushim.co.il/job/123/abc/"
+        company_text = "הצטרפות לצוות הפיתוח ועבודה על מערכות תוכנה. " * 10
+        schema = {"@type": "JobPosting", "title": "Junior QA Tester", "description": company_text,
+                  "hiringOrganization": {"name": "Violet Labs"}}
+        page = BeautifulSoup(f"""
+            <script type="application/ld+json">{json.dumps(schema)}</script>
+            <main><article><h1>Junior QA Tester</h1></article>
+            <section class="job-content-section-module__box"><h2>תיאור משרה</h2><p>{company_text}</p></section>
+            <section class="job-content-section-module__box"><h2>דרישות התפקיד</h2>
+            <p>ניסיון של שנתיים בבדיקות ידניות - חובה.</p></section>
+            <h2>משרות דומות ומומלצות בשבילך</h2><p>GPA 99 required.</p></main>
+        """, "html.parser")
+        with patch("hunt_sources.Web.html", return_value=(page, url)):
+            job = structured(Web(), "drushim-junior", url)
+        self.assertIn("ניסיון של שנתיים", required_tenure(qualifications(job["description"])))
+        self.assertNotIn("GPA 99", job["description"])
+
+    def test_readable_preview_and_long_unqualified_copy_remain_unverified(self):
+        url = "https://hiremetech.com/en-il/job/123"
+        body = "Join our team and help us make products for customers. " * 15
+        with patch("hunt_sources.Web.html") as fetch, patch("pipeline.public_url"):
+            with self.assertRaises(PostingIncomplete):
+                structured(Web(), "hireme-alerts", url)
+            fetch.assert_not_called()
+            job = record("board", "Software Intern", "Violet Labs", "https://example.org/jobs/1", body, "Israel", direct=True)
+            with self.assertRaises(PostingIncomplete):
+                verify(Web(), job)
+            with self.assertRaises(PostingClosed):
+                verify(Web(), dict(job, description=body + "This job is no longer available."))
+
+    def test_cato_uses_exact_greenhouse_id_for_custom_careers_urls(self):
+        url = "https://www.catonetworks.com/careers/careers-post/123?gh_jid=123"
+        job = record("catalog", "Software Intern", "Cato Networks", url, "", listing_url=url)
+        body = "<h2>Requirements</h2>" + "<p>Working knowledge of Python for software testing.</p>" * 10
+        response = {"id": 123, "title": "Software Intern", "company_name": "Cato Networks", "absolute_url": url,
+                    "location": {"name": "Haifa"}, "content": body}
+        with patch("hunt_sources.Web.json", return_value=response) as get, patch("pipeline.public_url"):
+            self.assertIn("Working knowledge of Python", verify(Web(), job)["description"])
+            get.assert_called_once_with("https://boards-api.greenhouse.io/v1/boards/catonetworks/jobs/123")
+        self.assertIn("greenhouse:123", job_keys(job))
+        with self.assertRaises(ValueError):
+            greenhouse_posting(Web(), dict(job, url=url.replace("gh_jid=123", "gh_jid=234")))
+
+    def test_samsung_official_name_matches_and_preserves_the_original_exclusion(self):
+        url = "https://www.comeet.com/jobs/samsung/D4.005/software-intern/BA.012"
+        body = "Requirements\n" + "Working knowledge of Python for software testing.\n" * 10
+        prior = record("catalog", "Software Intern", "Samsung Electronics", url, body, "Haifa")
+        current = dict(prior, company="Samsung Research and Development Center Israel")
+        with patch("pipeline.structured", return_value=current), patch("pipeline.public_url"):
+            verified = verify(Web(), prior)
+        self.assertEqual(verified["company"], current["company"])
+        self.assertEqual(initial_gate(verified, {"max_age_days": 14}, ["samsung electronics"]), "Employer excluded")
+
     def test_comeet_uses_public_structured_job_and_confirms_id(self):
         url = "https://www.comeet.com/jobs/violet/A1.002/software-intern/BA.012"
         posting = {"uid": "BA.012", "is_internal": False, "name": "Software Intern", "company_name": "Violet Labs",
@@ -438,6 +546,21 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "unverified")
             upsert_job(db, dict(self.job, description="Requirements\nLinux"), "2026-11-22T15:00:00+00:00")
             self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "new")
+
+    def test_incomplete_direct_snapshot_blocks_delivery_of_previously_prepared_cv(self):
+        root = self.add_ready_job()
+        job = dict(self.job, description="We work together on software for customers. " * 20)
+        with database() as db:
+            db.execute("UPDATE jobs SET assessment=?", (json_text({"job": job, "result": {"score": 80}}),))
+        cfg = {"send_email": True, "max_age_days": 14, "mail_batch_size": 5}
+        with patch("pipeline.CV_ROOT", root), patch("pipeline.deliver") as send:
+            self.assertEqual(send_ready(cfg, [], None), "no verified new matches")
+            send.assert_not_called()
+        with database() as db:
+            row = db.execute("SELECT status,detail,cv_file FROM jobs").fetchone()
+            self.assertEqual(row["status"], "unverified")
+            self.assertIn("Incomplete posting", row["detail"])
+            self.assertIsNone(row["cv_file"])
 
     def test_authoritative_snapshot_keeps_assessment_and_adds_aliases(self):
         mirror = dict(self.job, source="goozali", direct=False, listing_url="https://jobs.goozali.com/jobs/1",
