@@ -4,12 +4,13 @@ An hourly, local search for Israeli software internships, student positions and 
 
 ## Start on Windows
 
-This project uses a sibling [Evidence CV](https://github.com/ammar31mawassi/evidence-cv) checkout with an approved evidence bank, a local Ollama model and Docker Desktop. If Evidence CV is on a different path, supply `-CvRoot` when launching the first time. The default local model is `qwen3.5:4b`. The optional `CRITIC_MODEL` setting in the ignored `.env` selects another installed local model.
+Install Git and Docker Desktop, then run the setup script from the Job Hunt checkout in PowerShell. It prepares a sibling [Evidence CV](https://github.com/ammar31mawassi/evidence-cv) checkout. Use `-CvRoot` to point to an existing checkout elsewhere. See the [setup and operator handoff](docs/getting-started.md) for profile approval, optional Gmail setup and troubleshooting.
 
 ```powershell
-.\install-command.ps1
+.\setup.ps1
+# On a fresh setup, edit your private Evidence CV profile and projects, then run:
+.\setup.ps1 -ApproveProfile
 # Open a new PowerShell session.
-job-hunt
 job-hunt -Status
 ```
 
