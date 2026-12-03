@@ -43,7 +43,8 @@ DURATION_NUMBER = r"\d+(?:\.\d+)?|zero|one|two|three|four|five|six|seven|eight|n
 WORK_DURATION = re.compile(
     rf"(?<![\w.])(?P<number>{DURATION_NUMBER})\s*\+?(?:\s*(?:[-–—‑]|to|or|עד|או)\s*(?:{DURATION_NUMBER})\s*\+?)?"
     r"\s*-?\s*(?P<unit>years?|yrs?|months?|שנ(?:ה|ים|ות)|חודשים|חודש)(?!\w)"
-    r"|(?P<hebrew>שנתיים|שנה אחת|חצי שנה|שנה וחצי)(?!\w)", re.I)
+    r"|(?P<hebrew>שנתיים|שנה אחת|חצי שנה|שנה וחצי|שנה|שנת(?=\s+ני?סיון))(?!\w)", re.I)
+HEBREW_DURATION = {"שנתיים": 2, "שנה אחת": 1, "חצי שנה": .5, "שנה וחצי": 1.5, "שנה": 1, "שנת": 1}
 WORK_CONTEXT = re.compile(r"experience|develop(?:ing|ment)|working|testing|programming|ני?סיון|עבודה|פיתוח|בדיקות", re.I)
 SCOPED_EXPERIENCE = re.compile(r"experience (?:in|with|as|using|building|working|developing|testing)|ני?סיון (?:ב|עם)", re.I)
 SENIOR_MANAGEMENT = re.compile(r"\b(?:manager|director|head of|team lead(?:er)?|tech lead)\b|ראש צוות|מנהל", re.I)
@@ -192,18 +193,21 @@ def experience_requirements(items):
         durations = []
         for match in WORK_DURATION.finditer(text):
             after = text[match.end():].lstrip()
+            before = text[:match.start()].rstrip()
             academic = re.match(r"(?:remaining|left\b|until\b|of study|into .*degree|לסיום)", after, re.I)
             if academic or (ACADEMIC_TIME.search(text) and not WORK_CONTEXT.search(text)):
                 continue
-            if not WORK_CONTEXT.search(text) and not (item["type"] == "required" and text.rstrip(".") == match[0]):
+            bare_duration = item["type"] == "required" and not after.rstrip(".!?") and (
+                not before or re.fullmatch(r"at least|minimum(?: of)?|more than|over|greater than|up to|at most|"
+                                           r"maximum(?: of)?|לפחות|מינימום|מעל|עד", before, re.I))
+            if not WORK_CONTEXT.search(text) and not bare_duration:
                 continue
-            before = text[:match.start()].rstrip()
             if re.search(r"(?:up to|at most|maximum(?: of)?|עד)$", before, re.I):
                 durations.append((0, False))
                 continue
             strict = bool(re.search(r"(?:more than|over|greater than|מעל|>)$", before, re.I))
             if match["hebrew"]:
-                number = {"שנתיים": 2, "שנה אחת": 1, "חצי שנה": .5, "שנה וחצי": 1.5}[match["hebrew"]]
+                number = HEBREW_DURATION[match["hebrew"]]
             else:
                 raw = match["number"].casefold()
                 number = YEARS_IN_WORDS[raw] if raw in YEARS_IN_WORDS else float(raw)
@@ -214,9 +218,7 @@ def experience_requirements(items):
             years, strict = max(durations)
             if years or strict:
                 yield item, years, strict
-        elif not NO_EXPERIENCE.search(text) and TENURE.search(text) and (
-                not ACADEMIC_TIME.search(text) or WORK_CONTEXT.search(text)) and (
-                WORK_CONTEXT.search(text) or item["type"] == "required"):
+        elif not NO_EXPERIENCE.search(text) and TENURE.search(text) and WORK_CONTEXT.search(text):
             yield item, None, False
 
 
