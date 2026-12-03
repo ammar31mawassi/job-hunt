@@ -64,6 +64,9 @@ function Format-HuntStatus($Snapshot) {
     '{0,-14} {1}' -f 'Queue', $queue
 
     if ($counts.hold) { '{0,-14} {1} jobs need your review' -f 'On hold', $counts.hold }
+    foreach ($job in $Snapshot.experience_shortlist) {
+        '{0,-14} #{1} {2} | {3} | {4}/100' -f 'Experience fit', $job.id, $job.company, $job.title, $job.score
+    }
     if ($counts.unverified) { '{0,-14} {1} postings could not be verified' -f 'Unverified', $counts.unverified }
 
     $mailMode = if ($Snapshot.email_enabled) { 'On' } else { 'Paused' }

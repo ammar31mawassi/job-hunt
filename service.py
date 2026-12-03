@@ -102,7 +102,8 @@ def status():
             jobs.append({k: row[k] for k in ("id", "score", "status", "cv_file", "detail", "retry_after", "last_seen")}
                         | {k: job[k] for k in ("title", "company", "url", "location", "posted", "source")}
                         | {k: verdict[k] for k in ("matches", "gaps", "tracks", "expected_graduation",
-                                                   "eligibility_notes", "gpa_confirmed", "user_requested") if k in verdict})
+                                                   "eligibility_notes", "gpa_confirmed", "user_requested",
+                                                   "experience_review") if k in verdict})
         cutoff = recent_job_cutoff()
         queue_counts = dict(db.execute("""SELECT status, count(*) FROM jobs
                                          WHERE status IN ('new','hold','unverified','qualified','cv','ready')
@@ -114,6 +115,12 @@ def status():
             FROM jobs WHERE status IN ('ready','cv','qualified') AND (status='cv' OR last_seen>=?)
             ORDER BY CASE status WHEN 'ready' THEN 0 WHEN 'cv' THEN 1 ELSE 2 END, score DESC, id
             LIMIT 3
+        """, (cutoff,))]
+        experience_shortlist = [dict(row) for row in db.execute("""
+            SELECT id, json_extract(payload,'$.company') AS company, json_extract(payload,'$.title') AS title, score
+            FROM jobs WHERE status='hold' AND last_seen>=?
+            AND json_type(assessment, '$.result.experience_review')='array'
+            ORDER BY score DESC, id DESC LIMIT 5
         """, (cutoff,))]
         hireme_unreadable = [dict(row) for row in db.execute("""
             SELECT title, company, url, last_error AS reason FROM leads
@@ -130,7 +137,7 @@ def status():
                 "review_notices_sent": review_notices_sent, "last_sent_by_kind": last_sent_by_kind,
                 "runs": runs, "sources": sources,
                 "counts": dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")), "jobs": jobs,
-                "queue_counts": queue_counts, "active_matches": active_matches,
+                "queue_counts": queue_counts, "active_matches": active_matches, "experience_shortlist": experience_shortlist,
                 "hireme_unreadable": hireme_unreadable,
                 "deliveries": [dict(r) for r in db.execute("SELECT * FROM deliveries ORDER BY created DESC LIMIT 10")],
                 "linkedin_leads": dict(db.execute("""SELECT CASE WHEN resolved IS NULL THEN 'unresolved' ELSE 'resolved' END,

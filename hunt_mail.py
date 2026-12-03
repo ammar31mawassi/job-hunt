@@ -19,8 +19,8 @@ from bs4 import BeautifulSoup
 from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
 from hunt_sources import canonical
-from job_report import job_report, review_questions
-from screening import relevant_title, senior_title
+from job_report import experience_review_notes, job_report, review_questions
+from screening import relevant_title, seniority_blocked
 
 HIREME_SENDER = "agent@agent.hiremetech.com"
 LINKEDIN_SENDER = "jobalerts-noreply@linkedin.com"
@@ -34,7 +34,7 @@ def credentials(cfg):
     return token["username"], token["password"].replace(" ", "")
 
 
-def linkedin_links(content):
+def linkedin_links(content, *, allow_senior_roles=False):
     anchors = []
     for link in BeautifulSoup(content, "html.parser").select("a[href]"):
         try:
@@ -72,7 +72,7 @@ def linkedin_links(content):
                     break
             if company:
                 break
-        if not title or not relevant_title(title) or senior_title(title):
+        if not title or not relevant_title(title) or seniority_blocked(title, allow_senior_roles=allow_senior_roles):
             continue
         if url not in result or (company and not result[url]["company"]):
             result[url] = {"title": title, "company": company}
@@ -106,13 +106,13 @@ def alert_bodies(cfg, sender, *, subject_pattern=None):
 def linkedin_alerts(cfg):
     result = {}
     for body in alert_bodies(cfg, LINKEDIN_SENDER):
-        for url, lead in linkedin_links(body).items():
+        for url, lead in linkedin_links(body, allow_senior_roles=cfg.get("allow_senior_roles", False)).items():
             if url not in result or (lead["company"] and not result[url]["company"]):
                 result[url] = lead
     return result
 
 
-def hireme_links(content):
+def hireme_links(content, *, allow_senior_roles=False):
     result = {}
     for link in BeautifulSoup(content, "html.parser").select("a[href]"):
         try:
@@ -125,7 +125,7 @@ def hireme_links(content):
         if target.scheme != "https" or target.netloc not in {"hiremetech.com", "www.hiremetech.com"} or not match:
             continue
         title = link.get_text(" ", strip=True)
-        if not relevant_title(title) or senior_title(title):
+        if not relevant_title(title) or seniority_blocked(title, allow_senior_roles=allow_senior_roles):
             continue
         card = link.find_parent("td")
         fields = list(card.stripped_strings) if card else []
@@ -138,7 +138,7 @@ def hireme_links(content):
 def hireme_alerts(cfg):
     result = {}
     for body in alert_bodies(cfg, HIREME_SENDER, subject_pattern=r"\b\d+ new job match(?:es)? today\b"):
-        for url, lead in hireme_links(body).items():
+        for url, lead in hireme_links(body, allow_senior_roles=cfg.get("allow_senior_roles", False)).items():
             result.setdefault(url, lead)
     return result
 
@@ -200,7 +200,7 @@ def digest(picks, mail, delivery_id, *, profile=None, grade_sheets=None):
               <strong style="color:{colors[rating]}">{esc(rating)}</strong>{support}</li>""")
         if not points:
             text.append("Not stated")
-        notes = list(assessment.get("eligibility_notes", []))
+        notes = [*assessment.get("eligibility_notes", []), *(note for note, _ in experience_review_notes(assessment))]
         if assessment.get("user_requested"):
             requested_notes = ["Application packet prepared at your request."]
             if assessment["decision"] == "hold":

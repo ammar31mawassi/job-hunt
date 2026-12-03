@@ -1,6 +1,6 @@
 # Set up and run Job Hunt on Windows
 
-Job Hunt is configured for Israeli software internships, student positions and junior roles that accept candidates with zero years of professional experience. The first run uses preview mode. You can inspect matches before enabling Gmail.
+Job Hunt defaults to Israeli software internships, student positions and junior roles. Set your actual professional experience in `private/preferences.json` to personalize its screening. The first run uses preview mode. You can inspect matches before enabling Gmail.
 
 ## First run
 
@@ -43,6 +43,8 @@ Keep the PC awake and Docker running for the hourly scan. After shutdown, enter 
 4. Run `job-hunt -EnableEmail` and then `job-hunt -Doctor`. If the check fails, use `job-hunt -DisableEmail` while fixing the settings.
 
 You can tune preferences, add employers to your exclusion list and place an optional transcript at `job-hunt/private/grade-sheet.pdf`. Both repositories ignore their private folders. The Evidence CV profile approval needs to be renewed after editing either evidence file. Run setup with `-ApproveProfile` again after reviewing the edits.
+
+A role may appear under **Experience fit** if an approved project directly supports the work and the stated experience minimum is within your configured gap. Open the posting and check whether the employer will consider project evidence. [Experience shortlist settings](../README.md#experience-shortlist)
 
 ## Troubleshooting
 

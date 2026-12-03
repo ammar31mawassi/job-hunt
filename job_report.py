@@ -99,6 +99,15 @@ def job_report(job, assessment, profile=None):
     return {"experience": experience, "gpa": facts(gpa) or ["Not stated"], "requirements": requirements}
 
 
+def experience_review_notes(assessment):
+    for review in assessment.get("experience_review", []):
+        boundary = "more than" if review["strict"] else "at least"
+        question = (f"Confirm whether the employer will consider this project. The posting asks for {boundary} "
+                    f"{review['required_years']:g} years of experience. Your profile lists {review['candidate_years']:g}. "
+                    f"Verified project evidence — {review['evidence']}")
+        yield question, review["requirement"]
+
+
 def review_questions(assessment):
     questions = []
     for gap in dict.fromkeys(assessment.get("gaps", [])):
@@ -117,6 +126,7 @@ def review_questions(assessment):
         questions.append((question, gap))
     for note in assessment.get("eligibility_notes", []):
         questions.append((note, ""))
+    questions.extend(experience_review_notes(assessment))
     if assessment["why"] == "No usable qualification evidence":
         questions.append(("Open the posting to check which qualifications are mandatory.", ""))
     if assessment["why"] == "Insufficient evidence for the target track":

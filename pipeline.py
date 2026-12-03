@@ -8,6 +8,7 @@ import smtplib
 import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,13 +23,13 @@ from hunt_sources import (GREENHOUSE_HOSTS, PostingClosed, PostingIncomplete, We
                           firecrawl_hits, freehire_records, greenhouse_posting, search_linkedin_snapshot, structured,
                           verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
-from screening import assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
+from screening import EXPERIENCE_LIMIT, assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
                      json_text, now, payload_version, role_key, source_priority, suppress, upsert_job)
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-11-30.2"
+RATE_VERSION = "2026-12-03.1"
 
 
 def utc_after(**kwargs):
@@ -47,14 +48,18 @@ def settings():
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
     for name in ("send_email", "send_review_email", "linkedin_alerts", "hireme_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
-                 "consider_completed_bachelors"):
+                 "consider_completed_bachelors", "allow_senior_roles"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
     grade = cfg["confirmed_gpa_floor"]
     if grade is not None and (type(grade) is not int or not 0 <= grade <= 100):
         raise ValueError("confirmed_gpa_floor must be a whole number from 0 to 100 or null")
-    if type(cfg["professional_experience_years"]) is not int or cfg["professional_experience_years"] != 0:
-        raise ValueError("Job Hunt is configured for candidates with zero professional years")
+    for name in ("professional_experience_years", "max_project_experience_gap_years"):
+        value = cfg[name]
+        if value is None and name == "max_project_experience_gap_years":
+            continue
+        if type(value) not in {int, float} or value < 0 or not isfinite(value):
+            raise ValueError(f"{name} must be a finite, non-negative number")
     plan = cfg["graduation_by_semesters"]
     if not isinstance(plan, dict) or any(not re.fullmatch(r"[1-9]|1[0-2]", count)
             or not isinstance(month, str) or not re.fullmatch(r"20[0-9]{2}-(?:0[1-9]|1[0-2])", month)
@@ -70,7 +75,8 @@ def settings():
 
 def source_configs(cfg):
     configs = json.loads((ROOT / "sources.json").read_text(encoding="utf-8")) + cfg["additional_sources"]
-    configs = [c for c in configs if c["id"] not in cfg["disabled_sources"]]
+    configs = [dict(c, allow_senior_roles=cfg.get("allow_senior_roles", False))
+               for c in configs if c["id"] not in cfg["disabled_sources"]]
     if len({c["id"] for c in configs}) != len(configs):
         raise ValueError("Source IDs must be unique")
     return configs
@@ -304,6 +310,11 @@ def scan():
             if reason:
                 db.execute("""UPDATE jobs SET status='filtered',detail=? WHERE id=? AND mail_id IS NULL
                               AND status!='dismissed'""", (reason, job_id))
+            else:
+                db.execute("""UPDATE jobs SET status='new',detail=NULL,assessment=NULL,score=0,cv_id=NULL,cv_file=NULL,
+                             pdf_sha=NULL,attempts=0,retry_after=NULL,recheck=1 WHERE id=? AND mail_id IS NULL
+                             AND status='filtered' AND detail IN (?, 'Senior or management title')""",
+                           (job_id, EXPERIENCE_LIMIT))
             db.executemany("UPDATE leads SET resolved=?,last_error=NULL WHERE url=?", [(job_id, url) for url in links])
     return {"sources": results, "cooldown": sorted(cooldown), "screen": gates, "records": len(collected)}
 
@@ -708,6 +719,7 @@ def advance():
     stamp = hash_text(RATE_VERSION + MODEL + CRITIC + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
                       + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked, cfg["graduation_by_semesters"],
                                    cfg["confirmed_gpa_floor"], cfg["professional_experience_years"],
+                                   cfg["max_project_experience_gap_years"], cfg["allow_senior_roles"],
                                    cfg["consider_completed_bachelors"], cfg["allow_worldwide_remote"],
                                    cfg["allow_unspecified_remote"]]))
     refresh_policy(stamp)

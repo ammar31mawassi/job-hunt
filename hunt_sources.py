@@ -466,13 +466,13 @@ def listing_links(page, final, pattern):
 
 
 def listing(web, cfg, cache):
-    from screening import senior_title, relevant_title, entry_title
+    from screening import entry_title, relevant_title, seniority_blocked
 
     page, final = web.html(cfg["url"])
     links = listing_links(page, final, cfg["links"])
     if not links:
         raise ValueError("Listing selector found no posting links")
-    shortlist = [(url, title) for url, title in links if not senior_title(title)
+    shortlist = [(url, title) for url, title in links if not seniority_blocked(title, allow_senior_roles=cfg.get("allow_senior_roles", False))
                  and (not title or relevant_title(title) or entry_title(title))]
     results, failures = [], 0
     for url, _ in shortlist[:cfg.get("limit", 25)]:
@@ -518,14 +518,15 @@ def board_records(web, cfg):
             yield record(source, job["text"], company, job["hostedUrl"], "\n".join(body),
                          (job.get("categories") or {}).get("location"), direct=True)
     elif kind == "smartrecruiters":
-        from screening import israel_location, senior_title, relevant_title
+        from screening import israel_location, relevant_title, seniority_blocked
         endpoint = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
         for offset in range(0, 300, 100):
             page = web.json(endpoint, limit=100, offset=offset, country="il")
             for job in page["content"]:
                 city, country = (job["location"].get(k) or "" for k in ("city", "country"))
                 location = f"{city}, {'Israel' if country.casefold() == 'il' else country}"
-                if not israel_location(location) or senior_title(job["name"]) or not relevant_title(job["name"]):
+                if not israel_location(location) or not relevant_title(job["name"]) or seniority_blocked(
+                        job["name"], allow_senior_roles=cfg.get("allow_senior_roles", False)):
                     continue
                 detail = web.json(f"{endpoint}/{job['id']}")
                 sections = detail.get("jobAd", {}).get("sections", {})

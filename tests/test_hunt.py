@@ -15,7 +15,7 @@ from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, PostingIncomplete, Web, canonical, comeet_posting, description,
                           greenhouse_posting, reconcile_posting_text, record, search_linkedin_snapshot,
                           structured, workday_posting)
-from job_report import job_report
+from job_report import job_report, review_questions
 from pipeline import defer_verification, evaluate_job, import_hireme, send_ready, send_review_notices, verify
 from screening import assess, completed_degree_blocker, confirmed_gpa_clause, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
 from service import prepare
@@ -67,6 +67,88 @@ class ScreeningTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertIsNone(required_tenure(qualifications(body)))
+
+    def test_experience_gate_uses_minimum_range_and_candidate_gap(self):
+        for clause, years, gap, allowed in (
+            ("0–1 years of professional experience", 0, 0, True),
+            ("1–2 years of professional experience", 0, None, True),
+            ("12 months of professional experience", 0, None, True),
+            ("More than 1 year of professional experience", 0, None, False),
+            ("1.5 years of professional experience", 0, None, False),
+            ("1 year of experience\n2+ years of backend experience", 0, None, False),
+            ("ניסיון של שנתיים בפיתוח תוכנה", 0, None, False),
+            ("ניסיון של שנה אחת בפיתוח תוכנה", 0, None, True),
+            ("At least 3 years of professional experience preferred", 0, 0, True),
+            ("Professional experience in the industry is required", 5, None, False),
+            ("7+ years of professional experience", 5, None, True),
+            ("7 years of professional experience", 5, 1, False),
+            ("7 years of professional experience", 7, 0, True),
+            ("8 years of professional experience", 5, 3, True),
+        ):
+            with self.subTest(clause=clause, years=years, gap=gap):
+                job = record("board", "Software Engineer", "Violet Labs", "https://example.org/jobs/1",
+                             "We build useful software for customers. " * 10 + "\nRequirements\n" + clause, "Haifa")
+                cfg = {"max_age_days": 14, "professional_experience_years": years, "max_project_experience_gap_years": gap}
+                self.assertEqual(initial_gate(job, cfg, []), None if allowed else "Requires prior professional experience")
+        self.assertIsNone(initial_gate(dict(job, title="Senior Software Engineer"), dict(cfg, allow_senior_roles=True), []))
+        self.assertEqual(initial_gate(dict(job, title="Software Engineering Manager"), dict(cfg, allow_senior_roles=True), []),
+                         "Senior or management title")
+
+    def test_experience_shortlist_uses_confirmed_project_proofs_and_preserves_other_gates(self):
+        profile = {"skills": ["Python", "Kubernetes"], "education": []}
+        evidence = "Built a Python backend API with authentication, integration tests, and a production-style deployment."
+        catalog = {"projects": [{"id": "project", "approved": True, "limits": "Personal project", "contribution": "Author",
+                                 "bullets": [{"id": "project.1", "text": evidence, "sources": ["server.py"]}]}]}
+        cfg = {"minimum_fit": 50, "preferred_tracks": ["Backend and full-stack engineering"]}
+        job = record("board", "Junior Backend Software Engineer", "Violet Labs", "https://example.org/jobs/1",
+                     "Requirements\n1 year of professional experience developing backend APIs in Python.\nKnowledge of Python.", "Haifa")
+
+        def reviewer(_, payload, schema):
+            rid = payload["experience_ids_for_project_review"][0]
+            return {"level": "experienced", "blocker_ids": [rid], "uncertain_ids": [], "matches": [],
+                    "experience_matches": [{"rid": rid, "eid": "project.1"}]}
+
+        def critic(_, payload, schema):
+            if "comparisons" in payload:
+                self.assertTrue(all(" years " not in proof["work"] for proof in payload["comparisons"]))
+                return {"strong_experience_ids": [proof["id"] for proof in payload["comparisons"]]}
+            return {"level": "experienced", "blocker_ids": [], "uncertain_ids": [], "rejected_match_ids": []}
+
+        zero = assess(job, cfg, profile, catalog, reviewer, critic)
+        self.assertEqual(zero["why"], "Shortlisted for review with strong project evidence")
+        self.assertEqual(zero["decision"], "hold")
+        self.assertEqual(zero["experience_review"][0]["candidate_years"], 0)
+        self.assertGreaterEqual(zero["score"], 45)
+        self.assertEqual(zero["experience_review"][0]["evidence"], evidence)
+        self.assertIn(evidence, review_questions(zero)[0][0])
+        self.assertNotIn("1 year", " ".join(item["requirement"] for item in zero["matches"]))
+
+        seven = dict(job, title="Backend Software Engineer", description=job["description"].replace("1 year", "7 years"))
+        five = assess(seven, dict(cfg, professional_experience_years=5), profile, catalog, reviewer, critic)
+        self.assertEqual(five["decision"], "hold")
+        self.assertEqual(five["experience_review"][0]["required_years"], 7)
+        self.assertEqual(five["experience_review"][0]["candidate_years"], 5)
+
+        def reject_proof(*args):
+            return dict(critic(*args), strong_experience_ids=[])
+
+        missing_tool = dict(job, description=job["description"].replace("APIs in Python", "APIs in Python and Kubernetes"))
+        for result in (assess(job, cfg, profile, catalog, reviewer, reject_proof),
+                       assess(job, cfg, profile, {"projects": []}, reviewer, critic),
+                       assess(missing_tool, cfg, profile, catalog, reviewer, critic)):
+            self.assertEqual(result["why"], "Experience gap lacks strong project evidence")
+
+        def clearance_blocker(*args):
+            _, payload, _ = args
+            result = critic(*args)
+            if "blocker_ids" in result:
+                result["blocker_ids"].append(next(r["id"] for r in payload["requirements"] if "security clearance" in r["text"]))
+            return result
+
+        clearance = dict(job, description=job["description"] + "\nActive security clearance is mandatory.")
+        blocked = assess(clearance, cfg, profile, catalog, reviewer, clearance_blocker)
+        self.assertEqual(blocked["decision"], "reject")
+        self.assertNotIn("experience_review", blocked)
 
     def test_confirmed_gpa_accepts_inclusive_cutoffs_on_the_100_point_scale(self):
         for text in ("GPA of 80 or above.", "Minimum GPA: 75/100.", "A GPA of 80.", "ממוצע ציונים של 80 ומעלה"):

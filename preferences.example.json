@@ -4,6 +4,8 @@
   "minimum_review_fit": 45,
   "confirmed_gpa_floor": null,
   "professional_experience_years": 0,
+  "max_project_experience_gap_years": null,
+  "allow_senior_roles": false,
   "max_assess_per_tick": 3,
   "max_pdfs_per_tick": 3,
   "mail_batch_size": 5,
