@@ -7,9 +7,9 @@ import fitz
 
 TRANSCRIPT = re.compile(r"\b(?:transcripts?|grade[ -]?(?:sheets?|reports?)|marks?[ -]?sheets?|(?:record|statement) of grades)\b|"
                         r"ג[י]?ליון ציונים|תדפיס ציונים|דו[\"״]?ח ציונים", re.I)
-CV = re.compile(r"\b(?:cv|r[eé]sum[eé]|curriculum vitae)\b|קורות חיים|קו[\"״]?ח", re.I)
+CV = re.compile(r"\b(?:cvs?|r[eé]sum[eé]s?|curriculum vitae)\b|קורות חיים|קו[\"״]?ח", re.I)
 REQUEST = re.compile(r"\b(?:attach|upload|submit|enclose|include|send|provide|append|combine|merge)\b|"
-                     r"\b(?:must|should) be (?:attached|uploaded|submitted|included|provided|combined|merged)\b|"
+                     r"\b(?:must|should) be (?:attached|uploaded|submitted|included|sent|provided|combined|merged)\b|"
                      r"לצרף|להעלות|לשלוח|להגיש|מצורף|יש לצרף|חובה לצרף", re.I)
 DOCUMENTS = re.compile(r"\b(?:required (?:application )?documents|application materials|attachments required)\b|"
                        r"מסמכים נדרשים|מסמכים להגשה", re.I)

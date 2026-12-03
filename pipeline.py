@@ -29,7 +29,7 @@ from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-12-03.2"
+RATE_VERSION = "2026-12-03.3"
 
 
 def utc_after(**kwargs):
@@ -117,7 +117,8 @@ def import_linkedin(cfg, web, collected, at):
         active = db.execute("""SELECT id, payload FROM jobs WHERE last_seen>=? AND mail_id IS NULL
                                AND json_extract(payload,'$.source')='linkedin-alerts'
                                AND json_extract(payload,'$.url') LIKE 'https://www.linkedin.com/jobs/view/%'
-                               AND status IN ('new','hold','unverified','qualified','cv','ready')
+                               AND (status IN ('new','hold','unverified','qualified','cv','ready')
+                                    OR (status='filtered' AND detail='Requires prior professional experience'))
                                ORDER BY last_seen""", (cutoff,)).fetchall()
 
     by_role, links = defaultdict(list), defaultdict(list)
@@ -325,30 +326,31 @@ def verify(web, job):
         public_url(job["url"])
         return ensure_complete(job)
     url = job["listing_url"] or job["url"]
-    fresh = None
-    host = urlsplit(job["url"]).hostname or ""
-    adapter = None
+    employer = job["url"]
+    host = urlsplit(employer).hostname or ""
     if host == "www.linkedin.com" and job["source"] == "linkedin-alerts":
         fresh = verify_linkedin_snapshot(web, job)
-    elif host.endswith(".myworkdayjobs.com"):
-        adapter = workday_posting
-    elif host in GREENHOUSE_HOSTS:
-        adapter = greenhouse_posting
-    if adapter:
+    else:
         try:
-            fresh = adapter(web, job)
+            if host.endswith(".myworkdayjobs.com"):
+                fresh = workday_posting(web, job)
+            elif host in GREENHOUSE_HOSTS:
+                fresh = greenhouse_posting(web, job)
+            else:
+                fresh = structured(web, job["source"], employer, expected=job)
+            ensure_complete(fresh)
         except PostingClosed:
             raise
         except requests.HTTPError as error:
-            if error.response.status_code == 410:
-                raise PostingClosed("Workday removed this posting") from error
-            if url == job["url"]:
+            if error.response.status_code in {404, 410}:
+                raise PostingClosed("Employer removed this posting") from error
+            if employer == url or (error.response.status_code not in {403, 429} and error.response.status_code < 500):
                 raise
-        except (ValueError, KeyError, requests.RequestException):
-            if url == job["url"]:
+            fresh = structured(web, job["source"], url, expected=job)
+        except (PostingIncomplete, requests.Timeout, requests.ConnectionError):
+            if employer == url:
                 raise
-    if fresh is None:
-        fresh = structured(web, job["source"], url, expected=job)
+            fresh = structured(web, job["source"], url, expected=job)
     if normalized(fresh["title"]) != normalized(job["title"]):
         raise ValueError("Live posting title changed")
     if role_key(fresh) != role_key(job):

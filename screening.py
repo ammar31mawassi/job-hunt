@@ -24,7 +24,7 @@ SENIOR_BODY = re.compile(r"(?:looking for|seeking|hiring|this role is for)\s+(?:
 ISRAEL = re.compile(r"\bisrael\b|ישראל|tel[ -]?aviv|herzliya|herzliyya|haifa|jerusalem|rehovot|be[’'e-]*r[ -]?shev[ae]|ramat[ -]?gan|petah[ -]?tikv[ah]|ra[’']?anana|yokneam|netanya|kfar[ -]?saba|hod[ -]?hasharon|ness[ -]?ziona|caesarea|modi[’']?in|or[ -]?yehuda|"
                     r"givatayim|giv['’]?atayim|bnei[ -]brak|modi[’']?in|rishon[ -]lezion|"
                     r"תל אביב|חיפה|ירושלים|באר שבע|הרצליה|רעננה|רחובות|רמת גן|פתח תקווה|נתניה|כפר סבא|יקנעם|קיסריה|חולון|גבעתיים|מודיעין", re.I)
-OPTIONAL = re.compile(r"preferred|desirable|nice.to.have|bonus|a plus|advantage|יתרון|עדיפות", re.I)
+OPTIONAL = re.compile(r"preferred|desirable|nice.to.have|bonus|(?:a|big) plus|advantage|יתרון|עדיפות", re.I)
 MANDATORY = re.compile(r"\bmust\b|\brequired\b|minimum|at least|mandatory|חובה|מינימום|לפחות", re.I)
 EXPLICIT_REQUIRED = re.compile(r"\b(?:must|required|mandatory)\b|חובה", re.I)
 NO_EXPERIENCE = re.compile(r"no (?:prior |previous |professional )?(?:work )?experience (?:is )?(?:required|needed|necessary)|"
@@ -50,16 +50,20 @@ SCOPED_EXPERIENCE = re.compile(r"experience (?:in|with|as|using|building|working
 SENIOR_MANAGEMENT = re.compile(r"\b(?:manager|director|head of|team lead(?:er)?|tech lead)\b|ראש צוות|מנהל", re.I)
 EXPERIENCE_LIMIT = "Requires prior professional experience"
 ACADEMIC_TIME = re.compile(r"graduat|until (?:your )?degree|remaining|left to (?:complete|study)|academic year|years? (?:of study|into (?:your|the) degree)|student for|יתרת|לסיום|שנת לימוד", re.I)
-REQ = re.compile(r"\b(?:qualifications?|requirements?)\b|what (?:you(?:'ll| will) need|we(?:'re| are) looking for)|"
-                 r"what you(?:'ll| will)? bring|what will make you stand out|about you|who you are|must[ -]haves?|"
-                 r"skills (?:you bring|required|preferred)|preferred skills|(?:your|ideal) profile|"
+REQ = re.compile(r"\b(?:qualifications?|requirements?)\b|what (?:you(?:['’]ll| will) need|we(?:['’]re| are) looking for)|"
+                 r"\bto be a .{1,65}, you need\b|what you(?:['’]ll| will)? bring|what will make you stand out|about you|who you are|must[ -]haves?|"
+                 r"skills (?:you bring|required|preferred)|preferred (?:skills|attributes)|(?:your|ideal) profile|"
                  r"כישורים|דרישות(?: התפקיד| המשרה)?|מה צריך|מה נדרש|מה אנחנו מחפשים", re.I)
-END = re.compile(r"^(?:responsibilities|benefits|about (?:us|the team)|what we offer|equal opportunity|"
+END = re.compile(r"^(?:(?:key |job )?responsibilities|benefits|about (?:us|the team)|what we offer|equal opportunity|"
                  r"additional compensation|interview integrity|all qualified applicants|how to apply|physical demands|"
+                 r"company description|additional\s*information|job details|posting statement|primary location|"
+                 r"additional locations|shift|position of trust|work model for this role|bottom line|apply for this position|"
+                 r"our inclusive culture|why cisco|we want to hear from you|what you(?:['’]ll| will) do|"
                  r"תיאור התפקיד|תחומי אחריות|על החברה|מה אנחנו מציעים)\b", re.I)
 BOILERPLATE = re.compile(r"^(?:globally, our policy|all qualified applicants|if you need a reasonable accommodation|"
                          r"we win as a team and are committed|applicants for these positions may be limited)"
-                         r"|certain positions require access to controlled goods", re.I)
+                         r"|certain positions require access to controlled goods|"
+                         r"^\*?\s*משרה זו פונה לנשים וגברים|^null$|^if (?:you have a disability|the country/region you.re applying in)", re.I)
 TOOLS = re.compile(r"(?<![\w+#])(?:python|java|javascript|typescript|react|angular|vue|node(?:\.js)?|"
                    r"php|sql|mysql|postgres(?:ql)?|mongodb|aws|azure|gcp|docker|kubernetes|"
                    r"linux|c\+\+|c#|golang|rust|git|rest|pytorch|tensorflow)(?![\w+#])", re.I)
@@ -94,9 +98,10 @@ NUMBERS = dict(zip(
 SEMESTERS = re.compile(rf"\b({NUMBER})(?:\s*(?:[-–‑]|to|or|עד|או)\s*(?:{NUMBER}))?"
                        r"\s*(?:academic\s+)?(?:semesters?\b|סמסטר(?:ים)?)", re.I)
 STUDY_YEARS = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:academic\s+)?years?\b", re.I)
-REMAINING = re.compile(r"remaining|(?:left|until|before).*(?:graduat|complet|finish)|left (?:of|in) (?:stud|the degree)|"
+REMAINING = re.compile(r"remaining|(?:left|until|before).*(?:graduat|complet|finish)|"
+                       r"\bsemesters? for graduation\b|left (?:of|in) (?:stud|the degree)|"
                        r"years? left|semesters? left|יתרת|נותרו|לסיום", re.I)
-COMPANY_HISTORY = re.compile(r"\b(?:builds? on|founded|since our founding|we've been|we have been)\b", re.I)
+COMPANY_HISTORY = re.compile(r"\b(?:builds? on|founded|since our founding|we['’]ve been|we have been)\b", re.I)
 REMOTE = re.compile(r"\bremote\b|עבודה מרחוק", re.I)
 WORLDWIDE = re.compile(r"\bworldwide\b|\bglobal(?:ly)? remote\b|\bremote globally\b|anywhere in the world", re.I)
 FOREIGN = re.compile(r"\b(?:us|u\.s\.|usa|united states|uk|united kingdom|canada|germany|india|eu only|"
@@ -152,23 +157,30 @@ def parse_date(value):
 def qualifications(text, *, minimum_length=10, mandatory_pattern=MANDATORY):
     result = []
     section = "unspecified"
+    # A mirrored description can put a preference heading inline with the previous paragraph.
+    text = re.sub(r"(?i)\s+(?=(?:preferred (?:qualifications|attributes|skills)|advantages|big plus):\s+)", "\n", text)
     for line in text.splitlines():
-        delimiters = r"\s*[•▪●]\s*|(?<=[.!?;])\s+(?=[A-Zא-ת0-9])"
+        delimiters = (r"\s*[•▪●]\s*|(?<=;)\s+(?!(?i:or)\b)|"
+                      r"(?<![Ee]\.g\.)(?<![Ii]\.e\.)(?<![BSMbs][Ss]c\.)(?<![BMbm]\.[Ss]c\.)"
+                      r"(?<=[.!?])\s+(?=[A-Zא-ת0-9])")
         if line.count(" - ") >= 2 or ": -" in line:
             delimiters += r"|\s+-\s+(?!יתרון|חובה|לא חובה)(?=[A-Zא-ת0-9])"
         for part in re.split(delimiters, line):
-            part = re.sub(r"\s+", " ", part).strip(" \t-–:")
+            part = re.sub(r"\s+", " ", part).strip(" \t-–:\ufeff")
             if not part or BOILERPLATE.search(part):
                 continue
             heading, colon, remainder = part.partition(":")
+            heading = heading.rstrip(" .?!")
             if len(heading.split()) <= 9 and END.search(heading):
                 section = "unspecified"
                 if not remainder:
                     continue
             elif len(heading.split()) <= 9 and ((REQ.search(heading) and (colon or REQ.search(heading).end() == len(heading))) or
-                    re.fullmatch(r"(?:nice to have|a plus|bonus(?: points)?|advantages?|יתרונות?)", heading, re.I)):
+                    re.fullmatch(r"(?:nice to have|(?:a|big) plus|bonus(?: points)?|advantages?|יתרונות?|"
+                                 r"(?:if you have )?(?:proven |hands-on )*experience (?:in|with))", heading, re.I)):
                 section = "preferred" if OPTIONAL.search(heading) else "required"
-                if not colon and re.search(r"\b(?:experience|degree|must have)\b|ניסיון", heading, re.I):
+                if not colon and re.search(r"\b(?:experience|degree|must have)\b|ניסיון", heading, re.I) and not re.fullmatch(
+                        r"(?:required|preferred) experience", heading, re.I):
                     pass
                 else:
                     if not remainder:
@@ -568,10 +580,14 @@ def assess(job, cfg, profile, catalog, chat, critic_chat):
     blockers = [rid for rid in proposed_blockers if rmap[rid]["type"] != "preferred"
                 and hard_signal.search(rmap[rid]["text"])
                 and rid not in covered_education and rid not in exact_skill]
+    equivalent_degree = [rid for rid in blockers if DEGREE.search(rmap[rid]["text"])
+                         and DUAL_ROUTE.search(rmap[rid]["text"]) and not (GPA.search(rmap[rid]["text"])
+                                                                          or OTHER_CONDITION.search(rmap[rid]["text"]))]
+    blockers = [rid for rid in blockers if rid not in equivalent_degree]
     unconfirmed_practice = [rid for rid in proposed_blockers if rid not in blockers and rid not in handled_experience
                             and re.search(r"\bexperience\b|ני?סיון", rmap[rid]["text"], re.I)
                             and not NO_EXPERIENCE.search(rmap[rid]["text"])]
-    uncertain = list(dict.fromkeys(rid for rid in analysis["uncertain_ids"] + critique["uncertain_ids"] + unconfirmed_practice
+    uncertain = list(dict.fromkeys(rid for rid in analysis["uncertain_ids"] + critique["uncertain_ids"] + unconfirmed_practice + equivalent_degree
                                   if rmap[rid]["type"] != "preferred" and rid not in exact_skill
                                   and rid not in covered_education and rid not in handled_experience))
     # GPA thresholds that remain in the review need confirmation from the candidate.

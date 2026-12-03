@@ -38,6 +38,7 @@ class ScreeningTests(unittest.TestCase):
             ("יש לצרף קורות חיים וגיליון ציונים בקובץ אחד.", "combined"),
             ("Required application documents:\nCV\nAcademic transcript", "separate"),
             ("Upload your grade sheet separately from your CV.", "separate"),
+            ("CVs must be sent along with Grade sheet.", "separate"),
             ("Please upload the grade sheet in one PDF.", "separate"),
             ("Applicants should have a GPA of at least 85.", None),
             ("Do not upload a transcript with your application.", None),
@@ -332,6 +333,53 @@ class ScreeningTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def test_misrotech_uses_the_quoted_posting_and_detects_removed_jobs(self):
+        url = "https://misrotech.com/en/jobs/123-software-intern"
+        schema = {"@type": "JobPosting", "title": "Software Intern", "description": "Generated tag: Kubernetes required.",
+                  "hiringOrganization": {"name": "Violet Labs"}}
+        page = BeautifulSoup(f"""
+            <script type="application/ld+json">{json.dumps(schema)}</script>
+            <main><h1>Software Intern</h1><section><h2>Role requirements</h2><p>Kubernetes required.</p></section>
+            <div class="d-body"><div class="job-desc"><h3>Requirements</h3><p>Working knowledge of Python.</p></div></div>
+            <a href="https://example.org/jobs/intern">Apply now</a></main>
+        """, "html.parser")
+        closed = BeautifulSoup("<main><h1>Software Intern</h1><p>This job no longer appears on Violet Labs's careers site, so it was removed here.</p></main>", "html.parser")
+        with patch("hunt_sources.Web.html", side_effect=[(page, url), (closed, url)]):
+            job = structured(Web(), "misrotech", url)
+            self.assertEqual(job["description"], "Requirements\nWorking knowledge of Python.")
+            self.assertEqual(job["url"], "https://example.org/jobs/intern")
+            with self.assertRaises(PostingClosed):
+                structured(Web(), "misrotech", url, expected=job)
+
+    def test_verification_prefers_employer_and_honors_a_closed_job_heading(self):
+        official = "https://example.org/jobs/intern"
+        mirror = "https://misrotech.com/en/jobs/123-software-intern"
+        body = "Requirements\n" + "Working knowledge of Python on testing and integration tasks.\n" * 9
+        prior = record("misrotech", "Software Intern", "Violet Labs", official, body, "Haifa", listing_url=mirror)
+        current = dict(prior, description=body + "At least one year of relevant work experience.")
+        with patch("pipeline.structured", return_value=current) as reader, patch("pipeline.public_url"):
+            self.assertEqual(verify(Web(), prior)["description"], current["description"])
+            self.assertEqual(reader.call_args.args[2], official)
+        closed = BeautifulSoup("<h2>We are not accepting new applications for this role at this time.</h2>", "html.parser")
+        with patch("hunt_sources.Web.html", return_value=(closed, official)) as reader:
+            with self.assertRaises(PostingClosed):
+                verify(Web(), prior)
+            reader.assert_called_once_with(official)
+
+    def test_requirement_headings_and_parenthetical_examples(self):
+        text = ("What we’re looking for\nStrong programming fundamentals in at least one language (e.g. Python, Java).\n"
+                "Preferred Attributes\nAt least 2 years of API deployment experience.\n"
+                "Posting Statement\nA general statement about the company.")
+        parsed = qualifications(text)
+        self.assertEqual(parsed[0]["type"], "required")
+        self.assertIn("(e.g. Python, Java)", parsed[0]["text"])
+        self.assertEqual(parsed[1]["type"], "preferred")
+        self.assertIsNone(required_tenure(parsed))
+        self.assertEqual(parsed[2]["type"], "unspecified")
+        mixed = qualifications("Qualifications\n2+ years of QA experience; backend or frontend development is a bonus.")
+        self.assertEqual([item["type"] for item in mixed], ["required", "preferred"])
+        self.assertIn("2+ years", required_tenure(mixed))
+
     def test_structured_reader_preserves_visible_eligibility_and_grade_sheet_instructions(self):
         url = "https://example.org/careers/software-intern"
         body = "We build software and help new engineers learn from the team. " * 8
@@ -510,14 +558,16 @@ class SourceTests(unittest.TestCase):
                    "countries": ["il"], "description": "Requirements\nPython and Linux\n" * 15,
                    "posted_at": today.isoformat(), "last_seen_at": today.isoformat()}
         other = dict(posting, external_id="999", public_slug="another-violet-labs-job")
-        stale = dict(posting, last_seen_at=(today - timedelta(days=4)).isoformat())
-        replies = [{"data": [other, stale, posting]}, {"data": posting},
+        preview = dict(posting, description="Experience with")
+        replies = [{"data": [other, preview]}, {"data": posting}, {"data": posting},
                    {"data": dict(posting, closed_at=today.isoformat())}]
         with patch("hunt_sources.Web.json", side_effect=replies) as read, patch("pipeline.public_url"):
             web = Web()
             job = search_linkedin_snapshot(web, alert, posting["title"], posting["company"])
             self.assertEqual(job["url"], alert)
             self.assertEqual(job["listing_url"], "https://freehire.me/api/v1/jobs/software-intern-violet-labs")
+            self.assertIn("Python and Linux", job["description"])
+            self.assertEqual(read.call_args_list[1].args, (job["listing_url"],))
             self.assertIn("Python and Linux", verify(web, job)["description"])
             with self.assertRaises(PostingClosed):
                 verify(web, job)

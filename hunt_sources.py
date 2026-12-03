@@ -23,13 +23,14 @@ FREEHIRE_JOBS = "https://freehire.me/api/v1/jobs"
 MIRRORS = {"jobs.goozali.com", "www.drushim.co.il", "misrotech.com", "www.jobmaster.co.il", "www.alljobs.co.il",
            "hiremetech.com", "www.hiremetech.com"}
 HIREME_HOSTS = {"hiremetech.com", "www.hiremetech.com"}
-GREENHOUSE_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io", "www.catonetworks.com", "catonetworks.com"}
+GREENHOUSE_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io", "www.catonetworks.com", "catonetworks.com", "join.jfrog.com"}
 POSTING_CLOSED = re.compile(r"\b(?:this (?:job|role|position|posting) (?:is|has) (?:no longer (?:available|open|accepting applications)|"
                             r"closed|expired|been filled)|(?:this job|application) is no longer accepting applications|"
                             r"applications? for this (?:job|role) (?:is|are) no longer (?:open|accepted)|"
-                            r"position has been filled)\b|המשרה אינה זמינה|משרה זו נסגרה", re.I)
+                            r"position has been filled|(?:we are |we're )?not accepting (?:new )?applications for this role|"
+                            r"this job no longer appears on .{1,100} careers site)\b|המשרה אינה זמינה|משרה זו נסגרה", re.I)
 PREVIEW_MARKER = re.compile(r"(?im)^\s*(?:view|read|see) (?:the )?full (?:job (?:description|posting)|posting|description)"
-                            r"\s*[.→>]*\s*$|(?:\.{3}|…)\s*\Z")
+                            r"\s*[.→>]*\s*$|(?:\.{3}|…|\b(?:experience|familiarity|knowledge|proficiency) (?:with|in|of))\W*\Z")
 RELATED_HEADING = re.compile(r"^(?:(?:similar|related|recommended|other|more) (?:jobs|positions|roles|openings|opportunities)|"
                              r"משרות (?:נוספות|דומות)(?: .*)?|עוד משרות(?: מ.+)?)\s*[:.]?\s*$", re.I)
 QUALIFICATION_WORDS = re.compile(r"\b(?:experience (?:with|in|using|of)|(?:no|zero) (?:prior |professional )?experience|"
@@ -186,6 +187,10 @@ def visible_posting(page, title, *, host=""):
                     if normalized(node.get_text(" ", strip=True)) == identity]
     if len(headings) != 1:
         return ""
+    if host == "careers.riverside.com":
+        blocks = page.select(".position_description")
+        if len(blocks) == 1:
+            return description(blocks[0])
     heading = headings[0]
     for container in heading.parents:
         if heading.name == "h2":
@@ -338,6 +343,11 @@ def workday_posting(web, job):
 
 def greenhouse_identity(url):
     parsed = urlsplit(url)
+    if parsed.hostname == "join.jfrog.com" and parsed.path.rstrip("/") == "/job":
+        ids = {value for key, value in parse_qsl(parsed.query) if key in {"job", "gh_jid"}}
+        if len(ids) == 1 and re.fullmatch(r"[0-9]+", job_id := next(iter(ids))):
+            return "jfrog", job_id
+        return None
     if parsed.hostname in {"catonetworks.com", "www.catonetworks.com"}:
         match = re.fullmatch(r"/careers/careers-post/([0-9]+)/?", parsed.path)
         if not match or any(v != match[1] for k, v in parse_qsl(parsed.query) if k == "gh_jid"):
@@ -398,6 +408,17 @@ def structured(web, source, url, *, expected=None):
     parsed = urlsplit(final)
     if parsed.hostname in HIREME_HOSTS:
         raise PostingIncomplete("HireMe preview needs the full employer posting")
+    if any(POSTING_CLOSED.search(node.get_text(" ", strip=True)) for node in page.select("h1,h2,[role=alert]")):
+        raise PostingClosed("The posting page reports that applications are closed")
+    mirror_body = None
+    if parsed.hostname == "misrotech.com":
+        # The board publishes a generated summary and tags alongside the quoted employer text.
+        blocks = page.select(".d-body .job-desc")
+        if len(blocks) != 1:
+            if POSTING_CLOSED.search(page.get_text(" ", strip=True)):
+                raise PostingClosed("The listing reports that the employer removed this job")
+            raise PostingIncomplete("MisroTech did not expose the original job description")
+        mirror_body = description(blocks[0])
     if parsed.hostname in {"comeet.com", "comeet.co", "www.comeet.com", "www.comeet.co"} and parsed.path.startswith("/jobs/"):
         return comeet_posting(page, final, source)
     postings = []
@@ -438,7 +459,8 @@ def structured(web, source, url, *, expected=None):
             r"^\s*(?:apply\b|הגשת מועמדות)", link.get_text(" ", strip=True), re.I)]
         target = employer_link(links, final)
     title = item.get("title")
-    body = reconcile_posting_text(item.get("description"), visible_posting(page, title or "", host=host))
+    body = mirror_body if mirror_body is not None else reconcile_posting_text(
+        item.get("description"), visible_posting(page, title or "", host=host))
     return record(source, title, organisation.get("name"), target, body,
                   ", ".join(str(s) for s in dict.fromkeys(s for s in locality if s)), item.get("datePosted"),
                   direct=host not in MIRRORS, listing_url=final, expires=item.get("validThrough"))
@@ -546,8 +568,8 @@ def amazon_records(web, cfg):
             if job.get("country_code") != "ISR":
                 continue
             text = "\n".join((job.get("description") or "", "Basic qualifications",
-                             job.get("basic_qualifications") or "", "Preferred qualifications",
-                             job.get("preferred_qualifications") or ""))
+                             amazon_section(job, "basic_qualifications"), "Preferred qualifications",
+                             amazon_section(job, "preferred_qualifications")))
             posted = job.get("posted_date") or ""
             if posted:
                 try:
@@ -562,6 +584,10 @@ def amazon_records(web, cfg):
                          f"{job.get('city') or ''}, Israel", posted, direct=True, listing_url=link)
         if len(page["jobs"]) < 50:
             break
+
+
+def amazon_section(job, name):
+    return "" if job.get(name) in (None, "null") else job[name]
 
 
 def freehire_records(web, cfg, *, pages=3):
@@ -609,10 +635,10 @@ def linkedin_snapshot(item, alert_url):
 def search_linkedin_snapshot(web, url, title, company):
     page = web.json(FREEHIRE_JOBS + "/search", q=f"{title} {company}", countries="il", limit=30)
     for item in page["data"]:
-        try:
-            return linkedin_snapshot(item, url)
-        except (ValueError, TypeError):
-            continue
+        if item.get("source") == "linkedin" and str(item.get("external_id")) == url.rsplit("/", 1)[-1]:
+            slug = item.get("public_slug") or ""
+            if re.fullmatch(r"[a-z0-9-]{1,250}", slug):
+                return verify_linkedin_snapshot(web, {"listing_url": FREEHIRE_JOBS + "/" + slug, "url": url})
     return None
 
 
