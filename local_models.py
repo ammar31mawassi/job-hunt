@@ -58,3 +58,47 @@ def check_magnitude():
     if model not in {entry["id"] for entry in tags["data"]}:
         raise ValueError("The configured screening model is missing from Magnitude")
     return model
+
+
+QWEN4_ALIAS = "job-hunt-qwen4"
+QWEN4_ENDPOINT = "http://host.docker.internal:18244"
+
+
+def qwen4_request(path, *, body=None, timeout=4):
+    key = os.getenv("QWEN4_CRITIC_KEY")
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.request("POST" if body is not None else "GET", QWEN4_ENDPOINT + path,
+                                   headers={"Authorization": f"Bearer {key}"}, json=body, timeout=timeout,
+                                   allow_redirects=False)
+        if response.is_redirect:
+            raise ValueError("Local Qwen 4 endpoint redirected")
+        response.raise_for_status()
+        return response.json()
+
+
+def qwen4_critic(system, payload, schema):
+    body = {"model": QWEN4_ALIAS, "stream": False, "temperature": 0, "max_tokens": 600,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "job_eligibility_review", "strict": True, "schema": schema}}}
+    try:
+        reply = qwen4_request("/v1/chat/completions", body=body, timeout=(4, 240))
+        value = json.loads(reply["choices"][0]["message"]["content"])
+        jsonschema.validate(value, schema)
+        return value
+    except (ValueError, TypeError, KeyError, IndexError, requests.RequestException, jsonschema.ValidationError) as exc:
+        raise CVError(f"Qwen 4 second look unavailable ({type(exc).__name__})") from None
+
+
+def qwen4_status():
+    if not os.getenv("QWEN4_CRITIC_KEY") or os.getenv("HUNT_MODEL_PROVIDER", "ollama") != "ollama":
+        return "disabled"
+    try:
+        data = qwen4_request("/v1/models")
+        if any(entry["id"] == QWEN4_ALIAS for entry in data["data"]):
+            return "available"
+    except (ValueError, TypeError, KeyError, requests.RequestException):
+        pass
+    return "unavailable"

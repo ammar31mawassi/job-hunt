@@ -23,7 +23,7 @@ from hunt_sources import (GREENHOUSE_HOSTS, PostingClosed, PostingIncomplete, We
                           firecrawl_hits, freehire_records, greenhouse_posting, record, search_linkedin_snapshot, structured,
                           verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
-from local_models import check_magnitude, magnitude_config, magnitude_json
+from local_models import check_magnitude, magnitude_config, magnitude_json, qwen4_critic, qwen4_status
 from screening import EXPERIENCE_LIMIT, assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
 from secret_hunter import BrowserError, discover, public_application, public_browser
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
@@ -520,7 +520,8 @@ def evaluate_job(row, job, cfg, blocked, profile, catalog, stamp):
         value = assess(job, cfg, profile, catalog, magnitude_json, magnitude_json)
     else:
         value = assess(job, cfg, profile, catalog, ollama_json,
-                       lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC))
+                       lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC),
+                       second_look=qwen4_critic if os.getenv("QWEN4_CRITIC_KEY") else None)
     status = "qualified" if value["decision"] == "pass" else value["decision"]
     with database() as db:
         current = db.execute("SELECT status,prepare_requested FROM jobs WHERE id=?", (row["id"],)).fetchone()
@@ -772,6 +773,8 @@ def advance():
     cfg, blocked = settings()
     profile, catalog = validate_private(CV_ROOT / "private", require_seal=True)
     screening_models = "magnitude:" + magnitude_config()[1] if os.getenv("HUNT_MODEL_PROVIDER") == "magnitude" else MODEL + CRITIC
+    if os.getenv("HUNT_MODEL_PROVIDER", "ollama") == "ollama" and os.getenv("QWEN4_CRITIC_KEY"):
+        screening_models += f"|qwen4-second-look-v1:{cfg['minimum_review_fit']}"
     stamp = hash_text(RATE_VERSION + screening_models + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
                       + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked, cfg["graduation_by_semesters"],
                                    cfg["confirmed_gpa_floor"], cfg["professional_experience_years"],
@@ -816,6 +819,7 @@ def doctor():
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=15) as server:
                 server.login(username, password)
     return {"approved_evidence": True, "models": screening, "model_provider": provider,
+            "qwen4_second_look": qwen4_status(),
             "source_count": len(source_configs(cfg)) + int(cfg["secret_hunter"]),
             "employer_aliases": len(blocked), "gmail": cfg["send_email"], "linkedin_alerts": cfg["linkedin_alerts"],
             "hireme_alerts": cfg["hireme_alerts"]}

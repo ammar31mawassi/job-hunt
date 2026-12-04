@@ -18,6 +18,7 @@ $ErrorActionPreference = 'Stop'
 $settingsFile = Join-Path $PSScriptRoot 'private/preferences.json'
 $envFile = Join-Path $PSScriptRoot '.env'
 $api = 'http://127.0.0.1:8024'
+. (Join-Path $PSScriptRoot 'qwen4.ps1')
 
 function Invoke-HuntCompose {
     & docker compose --project-directory $PSScriptRoot --env-file $envFile -f (Join-Path $PSScriptRoot 'compose.yaml') @args
@@ -99,6 +100,7 @@ if ($Status -or $StatusRaw -or $Doctor -or $Scan -or $Process -or $Dismiss -or $
         return
     }
     Invoke-HuntCompose stop
+    Stop-HuntQwen4
     return
 }
 
@@ -169,7 +171,9 @@ if (-not $published) {
     $null = Wait-CvEndpoint 'http://127.0.0.1:5684/healthz'
     Set-Content -LiteralPath $marker -Value $hash
 }
+Start-HuntQwen4 (Read-HuntEnv)
 $result = Invoke-HuntApi '/doctor' -Timeout 50
 $run = Invoke-HuntApi '/run/scan' 'Post'
 Write-Host "Job Hunt started. Sources $($result.source_count) | email $($result.gmail) | n8n http://127.0.0.1:5684"
+if ($result.qwen4_second_look -ne 'disabled') { Write-Host "Qwen 4 second look $($result.qwen4_second_look)." }
 Write-Host "Scan $($run.status). Run job-hunt -Status to check the queue."

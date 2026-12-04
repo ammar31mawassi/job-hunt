@@ -13,6 +13,7 @@ services:
       HUNT_TOKEN: ${HUNT_TOKEN:?Run job-hunt.ps1 to initialize local settings}
       CRITIC_MODEL: ${CRITIC_MODEL:-}
       HUNT_MODEL_PROVIDER: ${HUNT_MODEL_PROVIDER:-ollama}
+      QWEN4_CRITIC_KEY: ${QWEN4_CRITIC_KEY:-}
       MAGNITUDE_URL: ${MAGNITUDE_URL:-http://magnitude:10100/inference/v1}
       MAGNITUDE_MODEL: ${MAGNITUDE_MODEL:-}
       MAGNITUDE_NETWORK_KEY: ${MAGNITUDE_NETWORK_KEY:-}

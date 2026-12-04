@@ -103,7 +103,7 @@ def status():
                         | {k: job[k] for k in ("title", "company", "url", "location", "posted", "source")}
                         | {k: verdict[k] for k in ("matches", "gaps", "tracks", "expected_graduation",
                                                    "eligibility_notes", "gpa_confirmed", "user_requested",
-                                                   "experience_review") if k in verdict})
+                                                   "experience_review", "second_look") if k in verdict})
         cutoff = recent_job_cutoff()
         queue_counts = dict(db.execute("""SELECT status, count(*) FROM jobs
                                          WHERE status IN ('new','hold','unverified','qualified','cv','ready')

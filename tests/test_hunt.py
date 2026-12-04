@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import fitz
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
 from application_materials import transcript_request
 from digest_mail import DeliveryUncertain
+from extract import CVError
 from hunt_mail import digest, hireme_links, linkedin_links, pdf_bytes
 from hunt_sources import (PostingClosed, PostingIncomplete, Web, canonical, comeet_posting, description,
                           greenhouse_posting, reconcile_posting_text, record, search_linkedin_snapshot,
@@ -32,6 +33,55 @@ def labeled_pdf(*labels):
 
 
 class ScreeningTests(unittest.TestCase):
+    def test_qwen4_only_reviews_eligible_borderline_decisions(self):
+        condition = "Availability for three days per week is required."
+        job = record("board", "Junior Backend Software Engineer", "Violet Labs", "https://example.org/jobs/1",
+                     f"Requirements\nKnowledge of Python.\n{condition}", "Haifa")
+        cfg = {"minimum_fit": 50, "minimum_review_fit": 45, "preferred_tracks": ["Backend and full-stack engineering"]}
+        profile = {"skills": ["Python"], "education": []}
+        catalog = {"projects": []}
+        condition_id = next(item["id"] for item in model_items(job["description"]) if item["text"] == condition)
+
+        def assess_with(analysis_blockers=(), critic_blockers=(), uncertain=(), referee_blockers=(), failure=False,
+                        posting=job, settings=cfg):
+            reviewer = Mock(return_value={"level": "entry", "blocker_ids": list(analysis_blockers),
+                                          "uncertain_ids": list(uncertain), "matches": []})
+            critic = Mock(return_value={"level": "entry", "blocker_ids": list(critic_blockers),
+                                        "uncertain_ids": [], "rejected_match_ids": []})
+            referee = Mock(return_value={"level": "entry", "blocker_ids": list(referee_blockers),
+                                         "uncertain_ids": [], "rejected_match_ids": []},
+                           side_effect=CVError("Unavailable") if failure else None)
+            return assess(posting, settings, profile, catalog, reviewer, critic, second_look=referee), referee
+
+        result, referee = assess_with(analysis_blockers=[condition_id])
+        self.assertEqual(result["decision"], "hold")
+        self.assertGreaterEqual(result["score"], cfg["minimum_review_fit"])
+        self.assertIn(condition, result["gaps"])
+        self.assertEqual(result["second_look"], {"status": "completed", "first_decision": "reject", "qwen4_decision": "hold"})
+        referee.assert_called_once()
+        self.assertIn("first_round_critic", referee.call_args.args[1])
+
+        result, referee = assess_with(uncertain=[condition_id], referee_blockers=[condition_id])
+        self.assertEqual(result["decision"], "hold")
+        self.assertEqual(result["second_look"]["qwen4_decision"], "reject")
+        self.assertIn(condition, result["gaps"])
+
+        result, referee = assess_with(uncertain=[condition_id], failure=True)
+        self.assertEqual(result["decision"], "hold")
+        self.assertEqual(result["second_look"], {"status": "unavailable"})
+        self.assertIn(condition, result["gaps"])
+
+        for case, expected in (
+            ({}, "pass"),
+            ({"analysis_blockers": [condition_id], "critic_blockers": [condition_id]}, "reject"),
+            ({"uncertain": [condition_id], "settings": dict(cfg, minimum_review_fit=100)}, "hold"),
+            ({"posting": dict(job, description=job["description"] + "\n2+ years of professional experience.")}, "reject"),
+        ):
+            with self.subTest(case=case):
+                result, referee = assess_with(**case)
+                self.assertEqual(result["decision"], expected)
+                referee.assert_not_called()
+
     def test_grade_sheet_is_requested_only_by_application_document_instructions(self):
         cases = (
             ("Please include your academic transcript along with your resume in a single PDF file.", "combined"),
