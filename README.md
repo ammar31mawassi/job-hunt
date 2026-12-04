@@ -87,3 +87,4 @@ docker compose exec -T hunter python -m unittest discover -s tests -v
 The [research notes](docs/research.md) compare the upstream repositories, their operational tradeoffs and the parts that influenced this workflow.
 The [local reader research](docs/reader-research.md) explains how Job Hunt checks structured data against the visible posting and handles incomplete listings.
 The [job API comparison](docs/job-apis.md) covers free employer feeds, remote job boards and hosted renderers for an Israel-focused search.
+The [discovery and local model guide](docs/discovery-and-models.md) explains Secret Hunter, the added employer sources and optional Magnitude screening.

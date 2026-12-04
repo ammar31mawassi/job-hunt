@@ -20,16 +20,18 @@ from onboarding import validate_private
 
 from application_materials import GradeSheetError, grade_sheet_attachment, transcript_request
 from hunt_sources import (GREENHOUSE_HOSTS, PostingClosed, PostingIncomplete, Web, ensure_complete, fetch_sources,
-                          firecrawl_hits, freehire_records, greenhouse_posting, search_linkedin_snapshot, structured,
+                          firecrawl_hits, freehire_records, greenhouse_posting, record, search_linkedin_snapshot, structured,
                           verify_linkedin_snapshot, workday_posting)
 from hunt_mail import credentials, deliver, digest, hireme_alerts, linkedin_alerts, pdf_bytes, review_digest
+from local_models import check_magnitude, magnitude_config, magnitude_json
 from screening import EXPERIENCE_LIMIT, assess, concepts, entry_title, get_tracks, initial_gate, normalized, tools
+from secret_hunter import BrowserError, discover, public_application, public_browser
 from storage import (CV_ROOT, PRIVATE, ROOT, STATE, database, hash_text, import_history, is_suppressed, job_keys,
                      json_text, now, payload_version, role_key, source_priority, suppress, upsert_job)
 
 CV_URL = os.getenv("CV_URL", "http://127.0.0.1:8012")
 CRITIC = os.getenv("CRITIC_MODEL") or MODEL
-RATE_VERSION = "2026-12-03.3"
+RATE_VERSION = "2026-12-04.1"
 
 
 def utc_after(**kwargs):
@@ -48,7 +50,7 @@ def settings():
         if type(cfg[name]) is not int or not lo <= cfg[name] <= hi:
             raise ValueError(f"{name} must be between {lo} and {hi}")
     for name in ("send_email", "send_review_email", "linkedin_alerts", "hireme_alerts", "allow_worldwide_remote", "allow_unspecified_remote",
-                 "consider_completed_bachelors", "allow_senior_roles"):
+                 "consider_completed_bachelors", "allow_senior_roles", "secret_hunter"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"{name} must be true or false")
     grade = cfg["confirmed_gpa_floor"]
@@ -101,6 +103,50 @@ def unique_alert_posting(candidates, *, minimum_priority=1):
     priority = max(map(source_priority, candidates), default=0)
     best = {job["url"]: job for job in candidates if source_priority(job) == priority}
     return next(iter(best.values())) if len(best) == 1 and priority >= minimum_priority else None
+
+
+def import_secret_hunter(cfg, web, collected, at):
+    source = "secret-hunter"
+    by_role = defaultdict(list)
+    for job in collected:
+        by_role[role_key(job)].append(job)
+    links = defaultdict(list)
+    checked = []
+    try:
+        with public_browser() as page:
+            leads, failures = discover(page, web, allow_senior_roles=cfg["allow_senior_roles"])
+            if not leads and failures:
+                return {"id": source, "error": "Public categories did not load"}, {}
+            with database() as db:
+                remember_alerts(db, leads, at)
+                unresolved = db.execute("""SELECT * FROM leads WHERE resolved IS NULL AND seen>=?
+                                           AND url GLOB 'https://secrethunter.io/jobs/*' ORDER BY checked, seen DESC""",
+                                        (utc_after(days=-cfg["max_age_days"]),)).fetchall()
+            for lead in unresolved:
+                job = unique_alert_posting(by_role[role_key(lead)], minimum_priority=2)
+                if job is None and len(checked) < 3 and (not lead["checked"] or lead["checked"] <= utc_after(hours=-24)):
+                    try:
+                        if url := public_application(page, web, lead["url"], lead["title"]):
+                            candidate = record(source, lead["title"], lead["company"], url, "")
+                            job = verify(web, candidate)
+                        elif not checked and os.getenv("FIRECRAWL_API_KEY"):
+                            found = search_alert_employer(web, lead, role_key(lead))
+                            if found:
+                                job = dict(found, source=source)
+                        if job is not None:
+                            collected.append(job)
+                            by_role[role_key(job)].append(job)
+                    except (ValueError, TypeError, KeyError, requests.RequestException):
+                        job = None
+                    checked.append((at, "Public card has no verified employer posting" if job is None else None, lead["url"]))
+                if job is not None:
+                    links[job["url"]].append(lead["url"])
+    except (BrowserError, ValueError, requests.RequestException) as exc:
+        return {"id": source, "error": type(exc).__name__}, {}
+    with database() as db:
+        db.executemany("UPDATE leads SET checked=?,last_error=? WHERE url=?", checked)
+    return {"id": source, "count": len(leads), "matched_to_posting": sum(map(len, links.values())),
+            "detail_errors": failures}, links
 
 
 def import_linkedin(cfg, web, collected, at):
@@ -268,9 +314,14 @@ def scan():
         results.append(result)
         collected.extend(jobs)
     alert_links = {}
+    if cfg.get("secret_hunter") and "secret-hunter" not in cooldown:
+        secret_result, alert_links = import_secret_hunter(cfg, web, collected, at)
+        results.append(secret_result)
     if cfg["linkedin_alerts"] and "linkedin-alerts" not in cooldown:
-        alert_result, alert_links = import_linkedin(cfg, web, collected, at)
+        alert_result, linkedin_links = import_linkedin(cfg, web, collected, at)
         results.append(alert_result)
+        for url, links in linkedin_links.items():
+            alert_links.setdefault(url, []).extend(links)
     if cfg["hireme_alerts"] and "hireme-alerts" not in cooldown:
         alert_result, hireme_links = import_hireme(cfg, web, collected, at)
         results.append(alert_result)
@@ -465,6 +516,8 @@ def evaluate_job(row, job, cfg, blocked, profile, catalog, stamp):
     reason = initial_gate(job, cfg, blocked)
     if reason:
         value = {"decision": "reject", "why": reason, "score": 0}
+    elif os.getenv("HUNT_MODEL_PROVIDER") == "magnitude":
+        value = assess(job, cfg, profile, catalog, magnitude_json, magnitude_json)
     else:
         value = assess(job, cfg, profile, catalog, ollama_json,
                        lambda system, payload, schema: ollama_json(system, payload, schema, model=CRITIC))
@@ -718,7 +771,8 @@ def send_review_notices(cfg, blocked, web):
 def advance():
     cfg, blocked = settings()
     profile, catalog = validate_private(CV_ROOT / "private", require_seal=True)
-    stamp = hash_text(RATE_VERSION + MODEL + CRITIC + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
+    screening_models = "magnitude:" + magnitude_config()[1] if os.getenv("HUNT_MODEL_PROVIDER") == "magnitude" else MODEL + CRITIC
+    stamp = hash_text(RATE_VERSION + screening_models + (CV_ROOT / "private/approval.json").read_text(encoding="utf-8")
                       + json_text([cfg["minimum_fit"], cfg["preferred_tracks"], blocked, cfg["graduation_by_semesters"],
                                    cfg["confirmed_gpa_floor"], cfg["professional_experience_years"],
                                    cfg["max_project_experience_gap_years"], cfg["allow_senior_roles"],
@@ -747,7 +801,12 @@ def doctor():
     tags = requests.get(os.environ["OLLAMA_URL"] + "/api/tags", timeout=8)
     tags.raise_for_status()
     names = {item["name"] for item in tags.json()["models"]}
-    if missing := {MODEL, CRITIC, worker.json()["model"]} - names:
+    provider = os.getenv("HUNT_MODEL_PROVIDER", "ollama")
+    if provider not in {"ollama", "magnitude"}:
+        raise ValueError("HUNT_MODEL_PROVIDER must be ollama or magnitude")
+    screening = [check_magnitude()] if provider == "magnitude" else [MODEL, CRITIC]
+    ollama_models = {worker.json()["model"], *(screening if provider == "ollama" else [])}
+    if missing := ollama_models - names:
         raise ValueError("Missing local Ollama models " + ", ".join(sorted(missing)))
     if cfg["send_email"] or cfg["linkedin_alerts"] or cfg["hireme_alerts"]:
         username, password = credentials(cfg)
@@ -756,6 +815,7 @@ def doctor():
 
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=15) as server:
                 server.login(username, password)
-    return {"approved_evidence": True, "models": [MODEL, CRITIC], "source_count": len(source_configs(cfg)),
+    return {"approved_evidence": True, "models": screening, "model_provider": provider,
+            "source_count": len(source_configs(cfg)) + int(cfg["secret_hunter"]),
             "employer_aliases": len(blocked), "gmail": cfg["send_email"], "linkedin_alerts": cfg["linkedin_alerts"],
             "hireme_alerts": cfg["hireme_alerts"]}

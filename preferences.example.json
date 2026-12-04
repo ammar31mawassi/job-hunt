@@ -17,6 +17,7 @@
   "send_review_email": false,
   "linkedin_alerts": false,
   "hireme_alerts": false,
+  "secret_hunter": true,
   "preferred_tracks": [
     "AI software and ML engineering",
     "Backend and full-stack engineering",

@@ -51,6 +51,10 @@ function Format-HuntStatus($Snapshot) {
         $unreadable = @($Snapshot.hireme_unreadable | Where-Object { $_ }).Count
         '{0,-14} {1} leads from email | {2} newly linked | {3} need a readable posting' -f 'HireMe', $hireme.count, $hireme.matched_to_posting, $unreadable
     }
+    $secretHunter = $scan.result.sources | Where-Object id -eq 'secret-hunter' | Select-Object -First 1
+    if ($secretHunter -and !$secretHunter.error) {
+        '{0,-14} {1} public cards | {2} newly linked to postings' -f 'Secret Hunter', $secretHunter.count, $secretHunter.matched_to_posting
+    }
 
     $pending = @(
         if ($counts.new) { "$($counts.new) to review" }

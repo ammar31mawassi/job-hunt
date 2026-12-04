@@ -401,6 +401,26 @@ def comeet_posting(page, final, source):
     raise ValueError("Comeet page has no public posting data")
 
 
+def cover_posting(page, url, source):
+    header = page.select_one(".apply_main .apply_left h2")
+    body = page.select_one(".apply_main .apply_right")
+    application = page.select_one('.apply_coloumn a[href*="comeet.com/jobs/cover/"]')
+    if not header or not body or not application:
+        raise PostingIncomplete("Cover did not expose a live job and application link")
+    posted = ""
+    for node in page.select('script[type="application/ld+json"]'):
+        try:
+            graph = json.loads(node.get_text()).get("@graph", [])
+            posted = next((entry.get("datePublished", "") for entry in graph if entry.get("@type") == "WebPage"), "")
+        except (ValueError, AttributeError):
+            continue
+        if posted:
+            break
+    place = header.parent.select_one("li")
+    location = place.get_text(" ", strip=True) if place else ""
+    return record(source, header.get_text(" ", strip=True), "Cover", url, str(body), location, posted, listing_url=url)
+
+
 def structured(web, source, url, *, expected=None):
     if urlsplit(url).hostname in HIREME_HOSTS:
         raise PostingIncomplete("HireMe preview needs the full employer posting")
@@ -410,6 +430,8 @@ def structured(web, source, url, *, expected=None):
         raise PostingIncomplete("HireMe preview needs the full employer posting")
     if any(POSTING_CLOSED.search(node.get_text(" ", strip=True)) for node in page.select("h1,h2,[role=alert]")):
         raise PostingClosed("The posting page reports that applications are closed")
+    if parsed.hostname == "www.cover.co.il" and re.fullmatch(r"/careers/[a-z0-9-]+/?", parsed.path):
+        return cover_posting(page, final, source)
     mirror_body = None
     if parsed.hostname == "misrotech.com":
         # The board publishes a generated summary and tags alongside the quoted employer text.
@@ -474,6 +496,11 @@ def listing_links(page, final, pattern):
         parsed = urlsplit(url)
         title = node.get_text(" ", strip=True)
         if parsed.hostname == origin and re.search(pattern, parsed.path):
+            if origin == "www.cover.co.il":
+                heading = node.select_one(".text > span")
+                if not heading:
+                    continue
+                title = heading.get_text(" ", strip=True)
             if origin == "www.drushim.co.il":
                 card = node.find_parent("article")
                 heading = card.select_one("h3") if card else None

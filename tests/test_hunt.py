@@ -16,9 +16,11 @@ from hunt_sources import (PostingClosed, PostingIncomplete, Web, canonical, come
                           greenhouse_posting, reconcile_posting_text, record, search_linkedin_snapshot,
                           structured, workday_posting)
 from job_report import job_report, review_questions
+from local_models import magnitude_config, magnitude_json
 from pipeline import defer_verification, evaluate_job, import_hireme, send_ready, send_review_notices, verify
 from screening import assess, completed_degree_blocker, confirmed_gpa_clause, education_review, initial_gate, model_items, qualifications, required_tenure, work_location
 from service import prepare
+from secret_hunter import cards
 from storage import company_key, database, is_suppressed, job_keys, json_text, now, role_key, suppress, upsert_job
 
 
@@ -333,6 +335,46 @@ class ScreeningTests(unittest.TestCase):
 
 
 class SourceTests(unittest.TestCase):
+    def test_secret_hunter_collects_public_cards_without_following_roles_or_senior_jobs(self):
+        page = """
+            <a href="/jobs/role/student-software"><span>Student Software Engineer</span><span>Category</span></a>
+            <a href="/jobs/ABc123/junior-software-engineer?lang=en"><span>Junior Software Engineer</span><span>Cover</span></a>
+            <a href="/jobs/Senior999"><span>Senior Software Engineer</span><span>Cover</span></a>
+            <a href="https://example.org/jobs/foreign"><span>Software Intern</span><span>Other</span></a>
+        """
+        self.assertEqual(dict(cards(page)), {"https://secrethunter.io/jobs/ABc123/junior-software-engineer":
+                                             {"title": "Junior Software Engineer", "company": "Cover"}})
+
+    def test_cover_official_posting_uses_role_and_location_from_the_job_block(self):
+        url = "https://www.cover.co.il/careers/junior-software-engineer/"
+        page = BeautifulSoup("""
+            <script type="application/ld+json">{"@graph":[{"@type":"WebPage","datePublished":"2026-11-24"}]}</script>
+            <main><section class="apply_coloumn"><div class="apply_main"><div class="apply_left">
+              <div class="apply_box"><h2>Junior Software Engineer</h2><ul><li>פתח תקווה</li><li>Full time</li></ul></div>
+            </div><div class="apply_right"><h2>Requirements</h2><p>Knowledge of Python.</p></div></div>
+            <a href="https://www.comeet.com/jobs/cover/1.00A/junior-software-engineer/6A.577">Apply</a></section>
+            <aside>Related position requires ten years of experience.</aside></main>
+        """, "html.parser")
+        with patch("hunt_sources.Web.html", return_value=(page, url)):
+            job = structured(Web(), "cover-careers", url)
+        self.assertEqual((job["title"], job["company"], job["location"], job["posted"]),
+                         ("Junior Software Engineer", "Cover", "פתח תקווה", "2026-11-24"))
+        self.assertEqual(job["description"], "Requirements\nKnowledge of Python.")
+
+    def test_magnitude_retries_invalid_json_and_restricts_local_endpoint(self):
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+        replies = iter([{"choices": [{"message": {"content": '{"ok":"yes"}'}}]},
+                        {"choices": [{"message": {"content": '{"ok":true}'}}]}])
+        with patch.dict("local_models.os.environ", MAGNITUDE_MODEL="local-model",
+                        MAGNITUDE_URL="http://magnitude:10100/inference/v1"), \
+                patch("local_models.magnitude_request", side_effect=replies) as read:
+            self.assertEqual(magnitude_json("Check", {"posting": "Fictional"}, schema), {"ok": True})
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args.args, ("POST", "/chat/completions"))
+        with patch.dict("local_models.os.environ", MAGNITUDE_MODEL="local-model",
+                        MAGNITUDE_URL="https://public.example.org/inference/v1"), self.assertRaises(ValueError):
+            magnitude_config()
+
     def test_misrotech_uses_the_quoted_posting_and_detects_removed_jobs(self):
         url = "https://misrotech.com/en/jobs/123-software-intern"
         schema = {"@type": "JobPosting", "title": "Software Intern", "description": "Generated tag: Kubernetes required.",
